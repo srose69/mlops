@@ -17,7 +17,11 @@
 
 namespace mlops_fbla_detail {
 
-constexpr int D = 128, G = 128, S = 16, SBG = G / S, W = 8;
+constexpr int D = MLOPS_FBLA_D, G = 128, S = 16, SBG = G / S, W = 8;
+// The mappings of the kernels (K: 64 channels per lane and half, V: 4 channels per lane, 32 lanes; the records, the metadata and the query stage of
+// 128 channels) are those of one head of 128 channels. A head of D = 128 H channels is H such halves that share the softmax: the scores of the halves
+// add before it, the weights apply to both V halves. Until the loops over the halves are in, another D does not build rather than build wrong.
+static_assert(D == 128, "mlops_fbla: the kernels handle a head dimension of 128 only (see the halves above)");
 constexpr int SLICE = 1024, MAX_SLICES = 4096;  // select pass: sub-blocks per slice; tokens <= 2^26
 constexpr uint32_t FULL = 0xffffffffu;
 constexpr uint32_t MAGIC = 0x4B400000u;         // FP32 bits of 1.5 * 2^23

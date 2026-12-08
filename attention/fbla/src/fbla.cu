@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH AdditionRef-Linking-Attribution-Exception
 // Copyright (C) 2026 srose69. mlops; see NOTICE, LICENSE and LICENSE-EXCEPTION (additional terms).
+#define MLOPS_FBLA_IMPL
 #include "common.cuh"
 #include "fbla_qkv.cuh"
 #include <cstdarg>
@@ -51,8 +52,8 @@ Geometry geometry(const mlops_fbla_config *c, int per_head = 0) {
   g.ctas = per_head > 0 ? per_head : (int)std::max<size_t>(1, (8 * (size_t)sm_count() + heads - 1) / heads);
   g.lse = 0;
   g.part = g.lse + up256(rows * g.nblocks * sizeof(float));
-  g.dpart = g.part + up256(rows * g.ctas * (MLOPS_FBLA_HEAD_DIM + 2) * sizeof(float));
-  g.row_lse = g.dpart + up256(rows * g.ctas * (MLOPS_FBLA_HEAD_DIM + 1) * sizeof(float));
+  g.dpart = g.part + up256(rows * g.ctas * (MLOPS_FBLA_D + 2) * sizeof(float));
+  g.row_lse = g.dpart + up256(rows * g.ctas * (MLOPS_FBLA_D + 1) * sizeof(float));
   g.counts = g.row_lse + up256(rows * sizeof(float));
   g.items = g.counts + up256(heads * g.nslices * sizeof(int));
   g.bytes = g.items + up256(heads * g.nslices * SLICE * sizeof(int));
@@ -69,8 +70,8 @@ bool valid_out_layout(const mlops_fbla_config *c) {
          c->out_token_stride % 8 == 0 && c->batch == 1;
 }
 void set_out_layout(const mlops_fbla_config *c, int count, mlops_fbla_detail::PrefillArgs &a) {
-  a.out_hs = c->out_head_stride ? c->out_head_stride : (int64_t)count * MLOPS_FBLA_HEAD_DIM;
-  a.out_ts = c->out_token_stride ? (int)c->out_token_stride : MLOPS_FBLA_HEAD_DIM;
+  a.out_hs = c->out_head_stride ? c->out_head_stride : (int64_t)count * MLOPS_FBLA_D;
+  a.out_ts = c->out_token_stride ? (int)c->out_token_stride : MLOPS_FBLA_D;
 }
 bool valid_shape(const mlops_fbla_config *c) {
   if (!c || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->tokens <= 0 || !valid_strides(c)) return false;
@@ -126,7 +127,7 @@ mlops_fbla_status prepare_decode(const char *fn, const mlops_fbla_config *c, boo
   a.nblocks = g.nblocks; a.nslices = g.nslices;
   a.hs = c->head_stride ? c->head_stride : c->capacity ? (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP : g.groups;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_HEAD_DIM) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
   const float tau = c->tau != 0.f ? c->tau : c->format == MLOPS_FBLA_3P3 ? 3e-4f : 1e-3f;
   a.log2_tau = log2f(tau);
@@ -229,7 +230,7 @@ extern "C" mlops_fbla_status mlops_fbla_prefill(const mlops_fbla_config *c, int 
   const int capacity = c->capacity ? c->capacity : c->tokens + count;
   a.hs = c->head_stride ? c->head_stride : (capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_HEAD_DIM) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
   const cudaError_t e = c->format == MLOPS_FBLA_3P3 ? mlops_fbla_detail::launch_prefill<3, 3>(a, stream)
                                                      : mlops_fbla_detail::launch_prefill<4, 2>(a, stream);
@@ -275,7 +276,7 @@ mlops_fbla_status prefill_at_args(const char *fn, const mlops_fbla_config *c, co
   set_out_layout(c, max_count, a);
   a.hs = c->head_stride ? c->head_stride : (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_HEAD_DIM) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
   return MLOPS_FBLA_OK;
 }
@@ -373,7 +374,7 @@ mlops_fbla_status qkv_chunk_args(const char *fn, const mlops_fbla_config *c, con
                 "tokens + max_count <= capacity", fn);
   if (!t->q_norm != !t->k_norm) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: q_norm and k_norm both or neither", fn);
   if (!(t->eps >= 0.f) || !(t->attention_factor >= 0.f)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: eps and attention_factor nonnegative", fn);
-  if (t->batch_stride < MLOPS_FBLA_HEAD_DIM || t->batch_stride % 2 || t->q_group_stride % 2 || t->kv_group_stride % 2 || t->q_group_stride < 0 || t->kv_group_stride < 0)
+  if (t->batch_stride < MLOPS_FBLA_D || t->batch_stride % 2 || t->q_group_stride % 2 || t->kv_group_stride % 2 || t->q_group_stride < 0 || t->kv_group_stride < 0)
     return fail(MLOPS_FBLA_INVALID_VALUE, "%s: the row stride (batch_stride) and the group strides must be even, the row at least 128", fn);
   for (const void *p : {(const void *)q_out, (const void *)k_out, (const void *)v_out, (const void *)t->freq})
     if (!aligned(p, 16)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: outputs and freq must be 16-byte aligned", fn);
@@ -418,7 +419,7 @@ extern "C" int mlops_fbla_cache_sizes(const mlops_fbla_config *c, mlops_fbla_siz
   out->coarse = units * sub * (coarse3 ? mlops_fbla_detail::record_bytes<3>() : mlops_fbla_detail::record_bytes<4>());
   out->fine = units * sub * (coarse3 ? mlops_fbla_detail::record_bytes<3>() : mlops_fbla_detail::record_bytes<2>());
   out->meta = units * 1024;
-  out->exact = heads * MLOPS_FBLA_GROUP * MLOPS_FBLA_HEAD_DIM * sizeof(uint16_t);
+  out->exact = heads * MLOPS_FBLA_GROUP * MLOPS_FBLA_D * sizeof(uint16_t);
   out->images = mlops_fbla_detail::prefill_tc_device() ? units * mlops_fbla_detail::IMAGE_SLOT : 0;
   return 1;
 }
@@ -593,7 +594,7 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
   if (gx <= 0 || p.geom[1] <= 0 || p.geom[2] <= 0) return -1;
   const int x = item % gx, z = item / (gx * (int)p.geom[1]);
   const int y = p.kind == MLOPS_FBLA_ITEM_FINISH || p.kind == MLOPS_FBLA_ITEM_QKV ? x : (item / gx) % (int)p.geom[1];
-  const int G = MLOPS_FBLA_GROUP, D = MLOPS_FBLA_HEAD_DIM, SBG = G / MLOPS_FBLA_SUBBLOCK;
+  const int G = MLOPS_FBLA_GROUP, D = MLOPS_FBLA_D, SBG = G / MLOPS_FBLA_SUBBLOCK;
   const long long row = 2 * D, cgu = (int)p.geom[MLOPS_FBLA_GEOM_CAPACITY_GROUPS], RC = p.geom[MLOPS_FBLA_GEOM_COARSE_BYTES], RF = p.geom[MLOPS_FBLA_GEOM_FINE_BYTES], hs = p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] ? p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] : cgu,
                 gs = p.geom[MLOPS_FBLA_GEOM_GROUP_STRIDE];
   int n = 0;

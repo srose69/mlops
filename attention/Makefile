@@ -20,25 +20,36 @@ FLAGS   = $(if $(CCBIN),-ccbin $(CCBIN)) -O3 -std=c++17 -Xcompiler -ffp-contract
           -I../positional/include -I../positional/rope/src
 HDRS    = include/mlops_attention.h include/mlops_fbla.h include/mlops_fbla_items.h include/mlops_fbla_items.cuh fbla/src/common.cuh fbla/src/fbla_kernels.cuh \
           fbla/src/fbla_prefill.cuh fbla/src/tensors/mma.cuh fbla/src/tensors/transcode.cuh fbla/src/tensors/fn.cuh \
-          fbla/src/tensors/prefill_tc.cuh fbla/src/fbla_qkv.cuh ../positional/include/mlops_rope.h ../positional/rope/src/rope.cuh
-OBJS    = fbla fbla_inst_3p3 fbla_inst_4p2
+          fbla/src/tensors/prefill_tc.cuh fbla/src/fbla_qkv.cuh fbla/src/fbla_dim.h ../positional/include/mlops_rope.h ../positional/rope/src/rope.cuh
+# DIMS: the head dimensions the library is built for (fbla_dim.h): the implementation compiles once per dimension, fbla_dispatch.cu has the public names
+DIMS    ?= 128
+OBJS    = $(foreach d,$(DIMS),fbla_d$(d) fbla_inst_3p3_d$(d) fbla_inst_4p2_d$(d)) fbla_dispatch
 NVCC_THREADS := $(shell t=$$(( $(JOBS) / $(words $(OBJS)) )); [ $$t -lt 1 ] && t=1; a=$(words $(ARCHS)); [ $$t -gt $$a ] && t=$$a; echo $$t)
 
 all: lib test-bin bench-bin
 
+define LIBRARY_DIM  # $(1) = object dir, $(2) = architecture flags, $(3) = head dimension
+$(1)/fbla_d$(3).o: fbla/src/fbla.cu $(HDRS) | $(1)
+	$(NVCC) $(FLAGS) $(2) -DMLOPS_FBLA_D=$(3) -c -o $$@ $$<
+$(1)/fbla_inst_3p3_d$(3).o: fbla/src/fbla_inst.cu $(HDRS) | $(1)
+	$(NVCC) $(FLAGS) $(2) -DMLOPS_FBLA_D=$(3) -DMLOPS_FBLA_CB=3 -DMLOPS_FBLA_FB=3 -c -o $$@ $$<
+$(1)/fbla_inst_4p2_d$(3).o: fbla/src/fbla_inst.cu $(HDRS) | $(1)
+	$(NVCC) $(FLAGS) $(2) -DMLOPS_FBLA_D=$(3) -DMLOPS_FBLA_CB=4 -DMLOPS_FBLA_FB=2 -c -o $$@ $$<
+endef
 define LIBRARY  # $(1) = object dir, $(2) = architecture flags
-$(1)/fbla.o: fbla/src/fbla.cu $(HDRS) | $(1)
-	$(NVCC) $(FLAGS) $(2) -c -o $$@ $$<
-$(1)/fbla_inst_3p3.o: fbla/src/fbla_inst.cu $(HDRS) | $(1)
-	$(NVCC) $(FLAGS) $(2) -DMLOPS_FBLA_CB=3 -DMLOPS_FBLA_FB=3 -c -o $$@ $$<
-$(1)/fbla_inst_4p2.o: fbla/src/fbla_inst.cu $(HDRS) | $(1)
-	$(NVCC) $(FLAGS) $(2) -DMLOPS_FBLA_CB=4 -DMLOPS_FBLA_FB=2 -c -o $$@ $$<
+# the dimensions of the dispatcher: a macro that calls X(d, ...) for each of them (nvcc splits -D at commas, so a header)
+$(1)/fbla_dims.h: Makefile | $(1)
+	printf '#define MLOPS_FBLA_DIMS(X, ...) $(foreach d,$(DIMS),X($(d), __VA_ARGS__))\n' > $$@
+$(1)/fbla_dispatch.o: fbla/src/fbla_dispatch.cu $(HDRS) $(1)/fbla_dims.h | $(1)
+	$(NVCC) $(FLAGS) -I$(1) $(2) -c -o $$@ $$<
 $(1)/libmlops_attention.a: $(foreach o,$(OBJS),$(1)/$(o).o)
 	rm -f $$@ && ar rcs $$@ $$^
 $(1):
 	mkdir -p $$@
 endef
 OBJDIR ?= out/obj
+$(foreach d,$(DIMS),$(eval $(call LIBRARY_DIM,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS),$(d))))
+$(foreach d,$(DIMS),$(eval $(call LIBRARY_DIM,out/native,-arch=sm_$(TEST_ARCH),$(d))))
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS)))
 $(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH)))
 out/libmlops_attention.a: $(OBJDIR)/libmlops_attention.a

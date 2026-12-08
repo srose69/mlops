@@ -80,6 +80,9 @@ typedef struct {
   int args_bytes;
   union { long long align; unsigned char bytes[MLOPS_FBLA_ITEM_ARGS_BYTES]; } args;
   long long geom[32];  /* (mlops_fbla_item_access, and the entry's own arguments after the args blob) */
+  /* The head dimension of the call (the library's build of it, MLOPS_FBLA_D): an executor that compiles the entries includes fbla_dim.h with
+   * -DMLOPS_FBLA_D=head_dim, so that the names of the entries are the ones of this dimension. */
+  int head_dim;
 } mlops_fbla_items;
 
 int mlops_fbla_prefill_at_items(const mlops_fbla_config *cfg, const int *length, const int *count, int max_count,

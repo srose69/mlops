@@ -85,6 +85,8 @@ typedef struct {
   int64_t out_head_stride, out_token_stride;
   /* Device lengths (the *_at calls): 0, one *length for every batch row; 1, length[b] for row b (decode_at, append_at, qkv_at; not prefill_at). */
   int length_stride;
+  /* The head dimension: 0 or 128, or another one the library was built for (mlops_fbla_head_dim_supported). */
+  int head_dim;
 } mlops_fbla_config;
 
 /* Scratch for one decode of this configuration (it depends on the current device's SM count).  Its initial
@@ -179,6 +181,9 @@ mlops_fbla_status mlops_fbla_qkv_at(const mlops_fbla_config *cfg, const int *len
 mlops_fbla_status mlops_fbla_qkv_prefill_at(const mlops_fbla_config *cfg, const int *length, const int *count, int max_count,
                                             const mlops_fbla_token *token, uint16_t *q_out, uint16_t *k_out, uint16_t *v_out,
                                             cudaStream_t stream);
+
+/* 1 if the library was built for this head dimension (0 means 128), else 0. */
+int mlops_fbla_head_dim_supported(int head_dim);
 
 const char *mlops_fbla_status_string(mlops_fbla_status status);
 const char *mlops_fbla_last_error(void);

@@ -3,6 +3,7 @@
 #ifndef MLOPS_FBLA_COMMON_CUH
 #define MLOPS_FBLA_COMMON_CUH
 
+#include "fbla_dim.h"
 #include "../../include/mlops_fbla.h"
 #ifndef __CUDACC_RTC__  // (the host pass: the work-item plan builders, mlops_fbla_items.h)
 #include "../../include/mlops_fbla_items.h"
