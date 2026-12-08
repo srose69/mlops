@@ -29,7 +29,12 @@ struct FastDiv {
 
 // Queries per (virtual) KV head of the decode for r q heads per KV head: r itself for 1, 2, 4; else the largest of 4, 2,
 // 1 that divides r (r / that virtual heads per KV head, Args.vg)
-inline int decode_group(int r) { return r == 1 || r == 2 || r == 4 ? r : r % 4 == 0 ? 4 : r % 2 == 0 ? 2 : 1; }
+// The queries a decode warp serves of one KV head (a ratio r of query heads to KV heads is split into r / decode_group virtual KV heads). Four need the
+// slots of coarse_kernel4, which fit the 48 KB of shared memory for a head of 128 channels only: a wider head takes at most two.
+inline int decode_group(int r) {
+  const int cap = MLOPS_FBLA_D == 128 ? 4 : 2;
+  return r == 1 || r == 2 || (r == 4 && cap == 4) ? r : r % cap == 0 ? cap : r % 2 == 0 ? 2 : 1;
+}
 
 // One decode: coarse, select and refine launches.  Warps of 8 per CTA.
 struct Args {

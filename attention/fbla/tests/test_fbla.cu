@@ -55,7 +55,11 @@ static uint16_t f2b_dir(float x, int dir) {  // toward -inf (dir < 0) or +inf
   return b;
 }
 
+// D: the channels of a half of a head, the unit of the format (records, metadata, the query's quantization); DT: the head dimension of the run (a
+// multiple of 128, set by main from MLOPS_FBLA_TEST_DIM or the loop over the dimensions of the library), H = DT / D halves.
 constexpr int D = 128, G = 128, S = 16;
+static thread_local int DT = 128;  // (thread-local: the jobs of the dimensions run side by side, each sets its own)
+static int H() { return DT / D; }
 
 // mlops_fbla.h, written from its text: the byte of a record holding word w of K (tensor 0) or V (1) of a lane.
 static int word_at(int bits, int tensor, int lane, int w) {
@@ -98,74 +102,77 @@ struct Case {
     std::mt19937 r(seed);
     std::normal_distribution<float> n01(0.f, 1.f);
     const size_t heads = (size_t)B * KH, pad = (size_t)groups * G;
-    q.resize((size_t)B * QH * D); qb.resize(q.size());
+    q.resize((size_t)B * QH * DT); qb.resize(q.size());
     for (size_t i = 0; i < q.size(); ++i) { qb[i] = f2b(1.5f * n01(r)); q[i] = b2f(qb[i]); }
-    k.assign(heads * pad * D, 0.f); v.assign(k.size(), 0.f);
-    std::vector<float> chan(D);
-    for (int c = 0; c < D; ++c) chan[c] = .2f + 1.5f * fabsf(n01(r));  // uneven channel ranges, as in K
+    k.assign(heads * pad * DT, 0.f); v.assign(k.size(), 0.f);
+    std::vector<float> chan(DT);
+    for (int c = 0; c < DT; ++c) chan[c] = .2f + 1.5f * fabsf(n01(r));  // uneven channel ranges, as in K
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < N; ++t)
-        for (int c = 0; c < D; ++c) {
-          k[(h * pad + t) * D + c] = b2f(f2b(chan[c] * n01(r) + (c % 7 == 0 ? 3.f : 0.f)));
-          v[(h * pad + t) * D + c] = b2f(f2b(n01(r)));
+        for (int c = 0; c < DT; ++c) {
+          k[(h * pad + t) * DT + c] = b2f(f2b(chan[c] * n01(r) + (c % 7 == 0 ? 3.f : 0.f)));
+          v[(h * pad + t) * DT + c] = b2f(f2b(n01(r)));
         }
     // metadata and codes of every group (the exact groups' are unused)
-    kbase.resize(heads * cgroups * D); kstep.resize(kbase.size()); vbase.resize(kbase.size()); vstep.resize(kbase.size());
-    kcode.assign(heads * pad * D, 0); vcode.assign(kcode.size(), 0);
+    kbase.resize(heads * cgroups * DT); kstep.resize(kbase.size()); vbase.resize(kbase.size()); vstep.resize(kbase.size());
+    kcode.assign(heads * pad * DT, 0); vcode.assign(kcode.size(), 0);
     for (int pass = 0; pass < 2; ++pass) {
       const std::vector<float> &x = pass ? v : k;
       std::vector<uint16_t> &base = pass ? vbase : kbase, &step = pass ? vstep : kstep;
       std::vector<uint8_t> &code = pass ? vcode : kcode;
       for (size_t h = 0; h < heads; ++h)
         for (int g = 0; g < groups; ++g)
-          for (int c = 0; c < D; ++c) {
+          for (int c = 0; c < DT; ++c) {
             const int n = std::min(G, N - g * G);
             float lo = INFINITY, hi = -INFINITY;
-            for (int t = 0; t < n; ++t) { const float e = x[(h * pad + g * G + t) * D + c]; lo = std::min(lo, e); hi = std::max(hi, e); }
-            const size_t m = (h * cgroups + g) * D + c;
+            for (int t = 0; t < n; ++t) { const float e = x[(h * pad + g * G + t) * DT + c]; lo = std::min(lo, e); hi = std::max(hi, e); }
+            const size_t m = (h * cgroups + g) * DT + c;
             base[m] = f2b_dir(lo, -1);
             step[m] = f2b_dir((hi - b2f(base[m])) * (1.f / 63.f), +1);
             for (int t = 0; t < n; ++t) {
-              const float e = x[(h * pad + g * G + t) * D + c];
+              const float e = x[(h * pad + g * G + t) * DT + c];
               const float s = b2f(step[m]), inv = s > 0 ? 1.f / s : 0.f;
-              code[(h * pad + g * G + t) * D + c] = (uint8_t)std::min(63.f, std::max(0.f, nearbyintf((e - b2f(base[m])) * inv)));
+              code[(h * pad + g * G + t) * DT + c] = (uint8_t)std::min(63.f, std::max(0.f, nearbyintf((e - b2f(base[m])) * inv)));
             }
           }
     }
-    // exact sink (group 0) and open (last group) arrays, [heads][128][128]
-    sk.assign(heads * G * D, 0); sv.assign(sk.size(), 0); ok.assign(sk.size(), 0); ov.assign(sk.size(), 0);
+    // exact sink (group 0) and open (last group) arrays, [heads][128][DT]
+    sk.assign(heads * G * DT, 0); sv.assign(sk.size(), 0); ok.assign(sk.size(), 0); ov.assign(sk.size(), 0);
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < G; ++t)
-        for (int c = 0; c < D; ++c) {
-          const size_t e = (h * G + t) * D + c;
-          sk[e] = f2b(k[(h * pad + t) * D + c]); sv[e] = f2b(v[(h * pad + t) * D + c]);
+        for (int c = 0; c < DT; ++c) {
+          const size_t e = (h * G + t) * DT + c;
+          sk[e] = f2b(k[(h * pad + t) * DT + c]); sv[e] = f2b(v[(h * pad + t) * DT + c]);
           const int to = (groups - 1) * G + t;
-          if (to < N) { ok[e] = f2b(k[(h * pad + to) * D + c]); ov[e] = f2b(v[(h * pad + to) * D + c]); }
+          if (to < N) { ok[e] = f2b(k[(h * pad + to) * DT + c]); ov[e] = f2b(v[(h * pad + to) * DT + c]); }
         }
-    // records and metadata
-    coarse.assign(heads * cgroups * 8 * 2 * cb * 256, 0);
-    fine.assign(heads * cgroups * 8 * 2 * fb * 256, 0);
+    // records and metadata: the record of sub-block j, half hh is the (j H + hh)-th of the head's, channel c of the half is c % 128
+    const size_t Hh = H();
+    coarse.assign(heads * cgroups * 8 * Hh * 2 * cb * 256, 0);
+    fine.assign(heads * cgroups * 8 * Hh * 2 * fb * 256, 0);
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < N; ++t)
-        for (int c = 0; c < D; ++c) {
-          const size_t sub = h * cgroups * 8 + t / S;
-          const int tt = t % S, ck = kcode[(h * pad + t) * D + c], cv = vcode[(h * pad + t) * D + c];
+        for (int ch = 0; ch < DT; ++ch) {
+          const int c = ch % D, hh = ch / D;
+          const size_t sub = (h * cgroups * 8 + t / S) * Hh + hh;
+          const int tt = t % S, ck = kcode[(h * pad + t) * DT + ch], cv = vcode[(h * pad + t) * DT + ch];
           const int lk = tt + 16 * (c / 64), sk_ = (c % 64) / 4, bk = c % 4;
           int sv_ = 0;
-          for (int x = 0; x < 16; ++x) { int ch, j; v_of(cb, x, ch, j); if (ch == c % 4 && j == tt / 4) sv_ = x; }
+          for (int x = 0; x < 16; ++x) { int cc, j; v_of(cb, x, cc, j); if (cc == c % 4 && j == tt / 4) sv_ = x; }
           int svf = 0;
-          for (int x = 0; x < 16; ++x) { int ch, j; v_of(fb, x, ch, j); if (ch == c % 4 && j == tt / 4) svf = x; }
+          for (int x = 0; x < 16; ++x) { int cc, j; v_of(fb, x, cc, j); if (cc == c % 4 && j == tt / 4) svf = x; }
           uint8_t *rc = coarse.data() + sub * 2 * cb * 256, *rf = fine.data() + sub * 2 * fb * 256;
           put(rc, cb, 0, lk, sk_, bk, ck >> fb); put(rf, fb, 0, lk, sk_, bk, ck & ((1 << fb) - 1));
           put(rc, cb, 1, c / 4, sv_, tt % 4, cv >> fb); put(rf, fb, 1, c / 4, svf, tt % 4, cv & ((1 << fb) - 1));
         }
-    meta.assign(heads * cgroups * 512, 0);
+    meta.assign(heads * cgroups * 512 * Hh, 0);  // a group's metadata: the KiB of half hh at hh KiB
     for (size_t hg = 0; hg < heads * cgroups; ++hg)
-      for (int c = 0; c < D; ++c) {
-        uint16_t *m = meta.data() + hg * 512;
+      for (int ch = 0; ch < DT; ++ch) {
+        const int c = ch % D, hh = ch / D;
+        uint16_t *m = meta.data() + (hg * Hh + hh) * 512;
         const int l = c / 4, x = c % 4;
-        m[8 * l + x] = kbase[hg * D + c]; m[8 * l + 4 + x] = kstep[hg * D + c];
-        m[256 + 8 * l + x] = vbase[hg * D + c]; m[256 + 8 * l + 4 + x] = vstep[hg * D + c];
+        m[8 * l + x] = kbase[hg * DT + ch]; m[8 * l + 4 + x] = kstep[hg * DT + ch];
+        m[256 + 8 * l + x] = vbase[hg * DT + ch]; m[256 + 8 * l + 4 + x] = vstep[hg * DT + ch];
       }
   }
 
@@ -175,51 +182,59 @@ struct Case {
   std::vector<double> reference_at(int P, const float *qv, int pc = S, int pe = S, bool fpe = false) const {
     const int groups = (P + G - 1) / G, nb = groups * 8, N = P;
     const size_t pad = (size_t)this->groups * G;
-    const float sl = (1.f / sqrtf((float)D)) * 1.4426950408889634f;  // FP32, as the kernel scales q
+    const float sl = (1.f / sqrtf((float)DT)) * 1.4426950408889634f;  // FP32, as the kernel scales q
     const double hoff = .5 * ((1 << fb) - 1);
-    std::vector<double> out((size_t)B * QH * D);
+    std::vector<double> out((size_t)B * QH * DT);
     for (int b = 0; b < B; ++b)
       for (int hq = 0; hq < QH; ++hq) {
         const int hk = hq / (QH / KH);
         const size_t h = (size_t)b * KH + hk;
-        float qs[D];
-        for (int c = 0; c < D; ++c) qs[c] = qv[((size_t)b * QH + hq) * D + c] * sl;
+        std::vector<float> qs(DT);
+        for (int c = 0; c < DT; ++c) qs[c] = qv[((size_t)b * QH + hq) * DT + c] * sl;
         // per sub-block: coarse and full scores
         std::vector<double> sc((size_t)nb * S, -INFINITY), sf(sc.size(), -INFINITY);
         std::vector<char> exact(nb, 0);
         for (int g = 0; g < groups; ++g) {
           const bool ex = g == 0 || g == groups - 1;
           const int n = std::min(G, N - g * G);
-          int8_t qh[D] = {};
-          double sq = 0, qbs = 0, qsum = 0;
+          // q is quantized per half of the head: its own q-hat, scale, base term and sum; a token's score is the sum over the halves
+          std::vector<int8_t> qh(DT, 0);
+          std::vector<double> sq(H(), 0), qbs(H(), 0), qsum(H(), 0);
           if (!ex) {  // z = q step exact; q-hat = rint(z r) of the exact product (z r in double: exact, then one rounding)
-            const float *qr = qv + ((size_t)b * QH + hq) * D;
-            float amax = 0;
-            for (int c = 0; c < D; ++c) amax = std::max(amax, fabsf(qr[c] * b2f(kstep[(h * cgroups + g) * D + c])));
-            const float sqf = amax * (sl * (1.f / 127.f)), rq = amax > 0 ? 127.f / amax : 0.f;
-            for (int c = 0; c < D; ++c) {
-              const float z = qr[c] * b2f(kstep[(h * cgroups + g) * D + c]);
-              qh[c] = (int8_t)nearbyint((double)z * rq);
-              qbs += (double)qr[c] * b2f(kbase[(h * cgroups + g) * D + c]);
-              qsum += qh[c];
+            const float *qr = qv + ((size_t)b * QH + hq) * DT;
+            for (int hh = 0; hh < H(); ++hh) {
+              float amax = 0;
+              for (int c = hh * D; c < (hh + 1) * D; ++c) amax = std::max(amax, fabsf(qr[c] * b2f(kstep[(h * cgroups + g) * DT + c])));
+              const float sqf = amax * (sl * (1.f / 127.f)), rq = amax > 0 ? 127.f / amax : 0.f;
+              for (int c = hh * D; c < (hh + 1) * D; ++c) {
+                const float z = qr[c] * b2f(kstep[(h * cgroups + g) * DT + c]);
+                qh[c] = (int8_t)nearbyint((double)z * rq);
+                qbs[hh] += (double)qr[c] * b2f(kbase[(h * cgroups + g) * DT + c]);
+                qsum[hh] += qh[c];
+              }
+              qbs[hh] *= sl;
+              sq[hh] = sqf;
             }
-            qbs *= sl;
-            sq = sqf;
           }
           for (int t = 0; t < n; ++t) {
             const int tok = g * G + t;
             if (ex) {
               double s = 0;
-              for (int c = 0; c < D; ++c) s += (double)qs[c] * k[(h * pad + tok) * D + c];
+              for (int c = 0; c < DT; ++c) s += (double)qs[c] * k[(h * pad + tok) * DT + c];
               sc[tok] = sf[tok] = s;
             } else {
-              double ic = 0, iff = 0;
-              for (int c = 0; c < D; ++c) {
-                const int code = kcode[(h * pad + tok) * D + c];
-                ic += (double)qh[c] * (code >> fb); iff += (double)qh[c] * code;
+              double scs = 0, sfs = 0;
+              for (int hh = 0; hh < H(); ++hh) {
+                double ic = 0, iff = 0;
+                for (int c = hh * D; c < (hh + 1) * D; ++c) {
+                  const int code = kcode[(h * pad + tok) * DT + c];
+                  ic += (double)qh[c] * (code >> fb); iff += (double)qh[c] * code;
+                }
+                scs += qbs[hh] + sq[hh] * ((1 << fb) * ic + hoff * qsum[hh]);
+                sfs += qbs[hh] + sq[hh] * iff;
               }
-              sc[tok] = qbs + sq * ((1 << fb) * ic + hoff * qsum);
-              sf[tok] = qbs + sq * iff;
+              sc[tok] = scs;
+              sf[tok] = sfs;
             }
           }
           for (int j = 0; j < 8; ++j) exact[g * 8 + j] = ex;
@@ -252,7 +267,8 @@ struct Case {
           lse[j] = mb + log2(sp);
           R = std::max(R, lse[j]) + log2(1 + exp2(-fabs(R - lse[j])));
         }
-        double L = 0, O[D] = {};
+        double L = 0;
+        std::vector<double> O(DT, 0.0);
         for (int j = 0; j < nbk; ++j) {
           if (!std::isfinite(lse[j])) continue;
           const bool ex = exact[bs[j] / S];
@@ -262,16 +278,16 @@ struct Case {
           const double w = exp2(mb - R);
           L += w * sp;
           const int g = bs[j] / G;
-          for (int c = 0; c < D; ++c) {
+          for (int c = 0; c < DT; ++c) {
             double acc = 0;
             for (int t = 0; t < bl[j]; ++t) {
               const int tok = bs[j] + t;
               if (!p[t]) continue;
               double val;
-              if (ex) val = v[(h * pad + tok) * D + c];
+              if (ex) val = v[(h * pad + tok) * DT + c];
               else {
-                const int code = vcode[(h * pad + tok) * D + c];
-                const double base = b2f(vbase[(h * cgroups + g) * D + c]), st = b2f(vstep[(h * cgroups + g) * D + c]);
+                const int code = vcode[(h * pad + tok) * DT + c];
+                const double base = b2f(vbase[(h * cgroups + g) * DT + c]), st = b2f(vstep[(h * cgroups + g) * DT + c]);
                 val = fine ? base + st * code : base + st * ((code >> fb) * (1 << fb) + hoff);
               }
               acc += p[t] * val;
@@ -279,7 +295,7 @@ struct Case {
             O[c] += w * acc;
           }
         }
-        for (int c = 0; c < D; ++c) out[((size_t)b * QH + hq) * D + c] = O[c] / L;
+        for (int c = 0; c < DT; ++c) out[((size_t)b * QH + hq) * DT + c] = O[c] / L;
       }
     return out;
   }
@@ -330,18 +346,19 @@ template <class T> static T *own(T *base, size_t unit, size_t heads) { return ba
 static int run(int cb, int fb, int B, int QH, int KH, int N, float tau, unsigned seed, int capacity = 0) {
   Case c(cb, fb, B, QH, KH, N, tau, seed, capacity);
   const std::vector<double> ref = c.reference();
-  const size_t heads = (size_t)B * KH, uc = 8u * 2 * cb * 256, uf = 8u * 2 * fb * 256;
+  const size_t heads = (size_t)B * KH, uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
   uint16_t *dq = up(c.qb), *dmeta, *dsk = up(c.sk), *dsv = up(c.sv), *dok = up(c.ok), *dov = up(c.ov), *dout;
   uint8_t *dc, *df;
-  place(c.meta, 512, heads, c.cgroups, &dmeta);
+  place(c.meta, um, heads, c.cgroups, &dmeta);
   place(c.coarse, uc, heads, c.cgroups, &dc);
   place(c.fine, uf, heads, c.cgroups, &df);
   CK(cudaMalloc(&dout, ref.size() * 2));
   mlops_fbla_config cfg{B, QH, KH, N, 0.f, tau, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, capacity};
+  cfg.head_dim = DT;
   set_strides(cfg, heads);
   const size_t sz = mlops_fbla_decode_scratch_bytes(&cfg);
   void *scratch; CK(cudaMalloc(&scratch, sz)); CK(cudaMemset(scratch, 0xFF, sz));  // no initial contents required
-  mlops_fbla_cache cache{own(dc, uc, heads), own(df, uf, heads), own(dmeta, 512, heads), dsk, dsv, dok, dov};
+  mlops_fbla_cache cache{own(dc, uc, heads), own(df, uf, heads), own(dmeta, um, heads), dsk, dsv, dok, dov};
   int f = 0;
   std::vector<uint16_t> first;
   for (int rep = 0; rep < 2; ++rep) {  // twice: the result repeats bitwise on the used scratch
@@ -358,8 +375,10 @@ static int run(int cb, int fb, int B, int QH, int KH, int N, float tau, unsigned
     }
     const double rel = sqrt(rms / nrm);
     const bool ok = rel < 4e-3 && worst < 2e-2 && same;
-    say("[%s] %d+%d B=%d heads %d/%d N=%-6d capacity %-6d tau %-6g run %d%s: rel. RMS error %.2e, max abs %.2e%s\n",
-           ok ? "PASS" : "FAIL", cb, fb, B, QH, KH, N, capacity, tau, rep, g_strided ? " (strided)" : "", rel, worst,
+    char dims[16] = "";
+    if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+    say("[%s] %d+%d%s B=%d heads %d/%d N=%-6d capacity %-6d tau %-6g run %d%s: rel. RMS error %.2e, max abs %.2e%s\n",
+           ok ? "PASS" : "FAIL", cb, fb, dims, B, QH, KH, N, capacity, tau, rep, g_strided ? " (strided)" : "", rel, worst,
            same ? "" : ", differs from run 0");
     f += !ok;
   }
@@ -1180,8 +1199,10 @@ static int run_batch_lengths(int cb, int fb, int QH, int KH, std::vector<int> n0
 
 int main() {
   std::vector<std::function<int()>> jobs;
+  int dim = 128;  // the head dimension of the jobs added next
   const auto add = [&](std::function<int()> fn, bool strided = false, bool images = false) {
-    jobs.push_back([=] { g_strided = strided; g_images = images; return fn(); });
+    const int d = dim;
+    jobs.push_back([=] { g_strided = strided; g_images = images; DT = d; return fn(); });
   };
   const bool tc = tc_prefill();
   for (int fmt = 0; fmt < 2; ++fmt) {
@@ -1279,6 +1300,30 @@ int main() {
     add([=] { return run_prefill_at(cb, fb, 1, 4, 2, 1000, {300, 212, 128, 1, 1407}, 67); }, true);
     add([=] { return run_device_length(cb, fb, 1, 16, 8, 120, 280, 3e-4f, 44); }, true);
     add([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, 54); }, true);
+  }
+  // The wider heads (a multiple of 128 channels: halves that share the softmax), the dimensions this build of the library has: decode over caches the host
+  // packs (every geometry class: MHA, GQA 2 / 4 as virtual heads of two queries, 8, odd ratios), the device length, the strides.
+  for (const int d : {256, 384, 512}) {
+    if (!mlops_fbla_head_dim_supported(d)) continue;
+    dim = d;
+    for (int fmt = 0; fmt < 2; ++fmt) {
+      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
+      add([=] { return run(cb, fb, 1, 2, 2, 384, 1e-2f, 101); });      // MHA, one closed group
+      add([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, 102); });     // GQA 2, open group of 104 tokens
+      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 103); });     // GQA 4 (2 x 2), batch 2
+      add([=] { return run(cb, fb, 1, 16, 8, 20000, 3e-4f, 104); });   // Qwen3 geometry, long context
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 0.f, 105); });       // format default tau
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e30f, 106); });     // nothing refined
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e-30f, 107); });    // everything refined
+      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 108, 8192); });  // a cache laid out for 8192 tokens, 3000 filled
+      add([=] { return run(cb, fb, 1, 8, 2, 2048, 1e-30f, 111); });    // GQA 4, everything refined
+      add([=] { return run(cb, fb, 1, 16, 2, 3000, 1e-3f, 113); });    // GQA 8 (4 x 2)
+      add([=] { return run(cb, fb, 1, 10, 2, 3000, 1e-3f, 115); });    // GQA 5 (5 x 1)
+      add([=] { return run(cb, fb, 1, 12, 2, 2048, 1e-3f, 117); });    // GQA 6 (3 x 2)
+      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 103); }, true);   // strided
+      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 108, 8192); }, true);
+    }
+    dim = 128;
   }
   std::vector<std::string> reports(jobs.size());
   std::vector<int> failed(jobs.size(), 0);

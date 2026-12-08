@@ -17,12 +17,16 @@
 
 namespace mlops_fbla_detail {
 
-constexpr int D = MLOPS_FBLA_D, G = 128, S = 16, SBG = G / S, W = 8;
-// The mappings of the kernels (K: 64 channels per lane and half, V: 4 channels per lane, 32 lanes; the records, the metadata and the query stage of
-// 128 channels) are those of one head of 128 channels. A head of D = 128 H channels is H such halves that share the softmax: the scores of the halves
-// add before it, the weights apply to both V halves. Until the loops over the halves are in, another D does not build rather than build wrong.
-static_assert(D == 128, "mlops_fbla: the kernels handle a head dimension of 128 only (see the halves above)");
+// D: the width of a half of a head, the one the mappings of the kernels are made for (K: 64 channels per lane and half of the token, V: 4 channels per
+// lane, 32 lanes; a record, the metadata and the query stage of 128 channels). A head of DT = MLOPS_FBLA_D channels is H = DT / D such halves that share
+// the softmax: the scores of the halves add before it, its weights apply to every V half. The halves lie side by side: the record of sub-block j of half h
+// is the (j H + h)-th of the group's, the group's metadata are H KiB (half h at h KiB), a BF16 row is DT channels.
+constexpr int D = 128, DT = MLOPS_FBLA_D, H = DT / D, G = 128, S = 16, SBG = G / S, W = 8;
+static_assert(DT % D == 0 && DT >= D, "mlops_fbla: the head dimension is a multiple of 128 (a smaller one is padded to 128 by the caller)");
 constexpr int SLICE = 1024, MAX_SLICES = 4096;  // select pass: sub-blocks per slice; tokens <= 2^26
+// CTAs per SM the decode kernels' registers are planned for: a head of one half keeps 128 registers; the codes and accumulators of each further half
+// of the head need more (with 128 they spill).
+constexpr int MIN_CTAS = H == 1 ? 2 : 1;
 constexpr uint32_t FULL = 0xffffffffu;
 constexpr uint32_t MAGIC = 0x4B400000u;         // FP32 bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.f;
@@ -302,29 +306,31 @@ __device__ __forceinline__ void online(float mb, float &m, float &alpha, float &
 // ---- per-group query quantization -------------------------------------------------------------
 // Lane channels 4 l .. + 3: z = q step_K, q-hat = rint(z fl(127 / max|z|)), sq = max|z| sl / 127, sl = fl(scale log2 e). A coarse code c decodes to
 // base + step (2^FB c + hoff): s = c0 + sq 2^FB (q-hat . c), c0 = sl q . base + sq hoff sum q-hat. The group state lives in the warp's shared slots.
+// Per half of the head (index hh): the q-hat words, the V affine and the score's terms; the P bytes and the lse are the head's.
 template <int QG> struct WarpSlots {
-  alignas(16) uint32_t stage[QG][32];  // q-hat words of the group
-  alignas(16) float4 vb[32], vs[32];   // the lanes' V affine of the group (coarse code -> value)
+  alignas(16) uint32_t stage[H][QG][32];  // q-hat words of the group
+  alignas(16) float4 vb[H][32], vs[H][32];  // the lanes' V affine of the group (coarse code -> value)
   alignas(16) uint32_t pb[QG][8];      // P bytes of the sub-block pair (16 + 16)
   alignas(16) float2 ls[QG * 8];       // the group's (m_block, sum p) per query and sub-block
 };
 template <int QG> struct GroupState {
-  float c0[QG], sqc[QG];  // coarse score = c0 + sqc * x
-  float sq[QG], qb[QG];   // full score = qb + sq * (q-hat . code) (refinement pass)
+  float c0[H][QG], sqc[H][QG];  // coarse score = the sum over the halves of c0 + sqc * x
+  float sq[H][QG], qb[H][QG];   // full score = the sum over the halves of qb + sq * (q-hat . code) (refinement pass)
 };
 
-// km, vm: the group's K and V metadata of the lane; qs: q (unscaled), sl: fl(scale log2 e).  r = 127 / max|z| correctly
+// km, vm: the group's K and V metadata of the lane for half hh of the head; qs: q (unscaled, DT channels), sl: fl(scale log2 e); stage, vbs, vss: the
+// half's.  r = 127 / max|z| correctly
 // rounded from MUFU.RCP (no IEEE-division slow path); rint(z r) is the low byte of the bits of fma(z, r, 1.5 * 2^23) (no
 // F2I).  The coarse and the refinement pass both run this on the same inputs, so their q-hat agree bit for bit.
 template <int CB, int FB, int QG>
-__device__ __forceinline__ void setup_group(int lane, uint4 km, uint4 vm, const float (*qs)[D], float sl, uint32_t (*stage)[32],
+__device__ __forceinline__ void setup_group(int lane, uint4 km, uint4 vm, const float (*qs)[DT], int hh, float sl, uint32_t (*stage)[32],
                                             GroupState<QG> &gs, float4 *vbs = nullptr, float4 *vss = nullptr) {
   constexpr float HOFF = .5f * ((1 << FB) - 1);
   float kb[4], ks[4];
   bf16x4(km.x, km.y, kb); bf16x4(km.z, km.w, ks);
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
-    const float4 q4 = reinterpret_cast<const float4 *>(qs[qi])[lane];
+    const float4 q4 = reinterpret_cast<const float4 *>(qs[qi] + D * hh)[lane];
     const float qf[4] = {q4.x, q4.y, q4.z, q4.w};
     float z[4], amax = 0.f, qb = 0.f;
 #pragma unroll
@@ -349,8 +355,8 @@ __device__ __forceinline__ void setup_group(int lane, uint4 km, uint4 vm, const 
     const uint32_t wq = prmt(prmt(bq[0], bq[1], 0x0040u), prmt(bq[2], bq[3], 0x0040u), 0x5410u);
     stage[qi][lane] = wq;
     qb = warp_sum(qb) * sl;
-    gs.c0[qi] = fmaf(sq * HOFF, warp_sum(qsum), qb); gs.sqc[qi] = sq * (1 << FB);
-    gs.sq[qi] = sq; gs.qb[qi] = qb;
+    gs.c0[hh][qi] = fmaf(sq * HOFF, warp_sum(qsum), qb); gs.sqc[hh][qi] = sq * (1 << FB);
+    gs.sq[hh][qi] = sq; gs.qb[hh][qi] = qb;
   }
   float vb[4], vs[4];
   bf16x4(vm.x, vm.y, vb); bf16x4(vm.z, vm.w, vs);
@@ -365,22 +371,25 @@ __device__ __forceinline__ void setup_group(int lane, uint4 km, uint4 vm, const 
 // ---- BF16 groups (sink, open) -----------------------------------------------------------------
 // s = sl (q . k) of the lane's token (qs: q unscaled, as the quantization takes it)
 template <int QG, class Pos>
-__device__ __forceinline__ void exact_scores(const uint16_t *k, int t0, int count, const float (*qs)[D], float sl, int lane,
+__device__ __forceinline__ void exact_scores(const uint16_t *k, int t0, int count, const float (*qs)[DT], float sl, int lane,
                                              float s[QG]) {
   const int t = lane & 15, h = lane >> 4, tok = t0 + t;
-  const uint4 *kp = reinterpret_cast<const uint4 *>(k + (size_t)tok * D + 64 * h);
   float x[QG];
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) x[qi] = 0.f;
 #pragma unroll
-  for (int m = 0; m < 8; ++m) {
-    const uint4 w = Pos::ro(kp + m);
-    float kv[8];
-    bf16x4(w.x, w.y, kv); bf16x4(w.z, w.w, kv + 4);
+  for (int hh = 0; hh < H; ++hh) {  // the halves of the head add into one score
+    const uint4 *kp = reinterpret_cast<const uint4 *>(k + (size_t)tok * DT + D * hh + 64 * h);
 #pragma unroll
-    for (int qi = 0; qi < QG; ++qi)
+    for (int m = 0; m < 8; ++m) {
+      const uint4 w = Pos::ro(kp + m);
+      float kv[8];
+      bf16x4(w.x, w.y, kv); bf16x4(w.z, w.w, kv + 4);
 #pragma unroll
-      for (int e = 0; e < 8; ++e) x[qi] = fmaf(qs[qi][64 * h + 8 * m + e], kv[e], x[qi]);
+      for (int qi = 0; qi < QG; ++qi)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) x[qi] = fmaf(qs[qi][D * hh + 64 * h + 8 * m + e], kv[e], x[qi]);
+    }
   }
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
@@ -391,8 +400,8 @@ __device__ __forceinline__ void exact_scores(const uint16_t *k, int t0, int coun
 
 template <int QG, class Pos>
 __device__ __forceinline__ void exact_block(const uint16_t *ek, const uint16_t *ev, int j, int count,
-                                            const float (*qs)[D], float sl, uint32_t (*pb)[8], int lane, float m[QG],
-                                            float l[QG], float o[QG][4]) {
+                                            const float (*qs)[DT], float sl, uint32_t (*pb)[8], int lane, float m[QG],
+                                            float l[QG], float o[QG][H][4]) {
   float s[QG], al[QG], w[QG];
   exact_scores<QG, Pos>(ek, j * S, count, qs, sl, lane, s);
 #pragma unroll
@@ -407,20 +416,23 @@ __device__ __forceinline__ void exact_block(const uint16_t *ek, const uint16_t *
 #pragma unroll
   for (int q0 = 0; q0 < QG; q0 += QT) {
     uint32_t P[QT][4];
-    float sp[QT], y[QT][4] = {};
+    float sp[QT], y[QT][H][4] = {};
 #pragma unroll
     for (int i = 0; i < QT; ++i) sp[i] = get_p(pb[q0 + i], P[i]);
 #pragma unroll
     for (int t = 0; t < S; ++t) {
-      float vv[4];
-      const uint2 x = j * S + t < count ? Pos::ro(reinterpret_cast<const uint2 *>(ev + (size_t)(j * S + t) * D) + lane)
-                                        : make_uint2(0u, 0u);
-      bf16x4(x.x, x.y, vv);
 #pragma unroll
-      for (int i = 0; i < QT; ++i) {
-        const float p = __uint_as_float(MAGIC | ((P[i][t >> 2] >> (8 * (t & 3))) & 255u)) - MAGICF;
+      for (int hh = 0; hh < H; ++hh) {
+        float vv[4];
+        const uint2 x = j * S + t < count ? Pos::ro(reinterpret_cast<const uint2 *>(ev + (size_t)(j * S + t) * DT + D * hh) + lane)
+                                          : make_uint2(0u, 0u);
+        bf16x4(x.x, x.y, vv);
 #pragma unroll
-        for (int c = 0; c < 4; ++c) y[i][c] = fmaf(p, vv[c], y[i][c]);
+        for (int i = 0; i < QT; ++i) {
+          const float p = __uint_as_float(MAGIC | ((P[i][t >> 2] >> (8 * (t & 3))) & 255u)) - MAGICF;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) y[i][hh][c] = fmaf(p, vv[c], y[i][hh][c]);
+        }
       }
     }
 #pragma unroll
@@ -428,7 +440,9 @@ __device__ __forceinline__ void exact_block(const uint16_t *ek, const uint16_t *
       const int qi = q0 + i;
       l[qi] = fmaf(al[qi], l[qi], w[qi] * sp[i]);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) o[qi][c] = fmaf(al[qi], o[qi][c], w[qi] * y[i][c]);
+      for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) o[qi][hh][c] = fmaf(al[qi], o[qi][hh][c], w[qi] * y[i][hh][c]);
     }
   }
   __syncwarp();
@@ -446,29 +460,29 @@ template <class Pos> __device__ __forceinline__ int units_of(const Args &a, int 
 
 template <int QG> struct SmemCoarse {
   struct MergeStorage {
-    alignas(16) float o[W][QG][D];
+    alignas(16) float o[W][QG][DT];
     float m[W][QG], l[W][QG];
   };
   WarpSlots<QG> ws[W];
   union {
-    alignas(16) float qs[W][QG][D];  // q (unscaled), per warp
+    alignas(16) float qs[W][QG][DT];  // q (unscaled), per warp
     MergeStorage merge;  // q has been consumed before the CTA reduces its output
   } u;
 };
 
-template <int QG> struct Run {  // a warp's running softmax
-  float m[QG], l[QG], o[QG][4];
+template <int QG> struct Run {  // a warp's running softmax; o: the lane's 4 channels of every half of the head
+  float m[QG], l[QG], o[QG][H][4];
 };
 
 // Empty items still publish their partial: later passes and executors may read the full grid.
 template <int QG, class Pos, bool Coarse>
 __device__ __forceinline__ void empty_partial(const Args &a) {
-  constexpr int STRIDE = D + (Coarse ? 2 : 1);
+  constexpr int STRIDE = DT + (Coarse ? 2 : 1);
   float *base = Coarse ? a.part : a.dpart;
-  for (int i = Pos::tid(); i < QG * D; i += 32 * W) {
-    const int qi = i / D, ch = i % D;
+  for (int i = Pos::tid(); i < QG * DT; i += 32 * W) {
+    const int qi = i / DT, ch = i % DT;
     float *part = base + (((size_t)Pos::y() * QG + qi) * Pos::nx() + Pos::x()) * STRIDE;
-    part[STRIDE - D + ch] = 0.f;
+    part[STRIDE - DT + ch] = 0.f;
     if (!ch) {
       part[0] = Coarse ? -INFINITY : 0.f;
       if constexpr (Coarse) part[1] = 0.f;
@@ -480,18 +494,24 @@ __device__ __forceinline__ void empty_partial(const Args &a) {
 // so a score needs no cross-lane sum.  V: lane l holds channels 4 l .. + 3 of A (va) and B (vb).
 // Registers just consumed are refilled from the next pair (nk, nv); (m_block, sum p) go to the warp's slots.
 
+// The pair's records of the halves of the head h = 0 .. H - 1 are adjacent (the record of sub-block j, half h is the (j H + h)-th): kc[h], va[h], vb[h]
+// are half h's codes, nk / nv the next pair's first half. A token's score is the sum over the halves.
 template <int CB, int QG>
-__device__ __forceinline__ void coarse_pair(Codes<CB> (&kc)[2], Codes<CB> &va, Codes<CB> &vb, const uint8_t *nk, Rec nv,
+__device__ __forceinline__ void coarse_pair(Codes<CB> (&kc)[H][2], Codes<CB> (&va)[H], Codes<CB> (&vb)[H], const uint8_t *nk, Rec nv,
                                             WarpSlots<QG> &ws, const GroupState<QG> &gs, int lane, int J, Run<QG> &r) {
   constexpr int RB = record_bytes<CB>();
   const bool upper = (tid_x() & 31) >= 16;  // this lane's token is in B (re-read: not kept live)
-  float x[QG];
-  qk_token<CB, QG>(ws.stage, kc, x);
-  load_k_token<CB>(kc, nk);
+  float x[H][QG];
+#pragma unroll
+  for (int hh = 0; hh < H; ++hh) qk_token<CB, QG>(ws.stage[hh], kc[hh], x[hh]);
+#pragma unroll
+  for (int hh = 0; hh < H; ++hh) load_k_token<CB>(kc[hh], nk + hh * RB);
   float mA[QG], mB[QG], al[QG], wA[QG], wB[QG];
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
-    const float s = fmaf(gs.sqc[qi], x[qi], gs.c0[qi]);
+    float s = fmaf(gs.sqc[0][qi], x[0][qi], gs.c0[0][qi]);
+#pragma unroll
+    for (int hh = 1; hh < H; ++hh) s += fmaf(gs.sqc[hh][qi], x[hh][qi], gs.c0[hh][qi]);
     const float mh = max16(s), mo = __shfl_xor_sync(FULL, mh, 16);
     mA[qi] = upper ? mo : mh; mB[qi] = upper ? mh : mo;
     const float mn = fmaxf(r.m[qi], fmaxf(mA[qi], mB[qi]));
@@ -503,8 +523,13 @@ __device__ __forceinline__ void coarse_pair(Codes<CB> (&kc)[2], Codes<CB> &va, C
   // P V by query pairs (QC at a time): the V codes stay, their decode repeats for QG = 4 instead of holding
   // P and y of all four queries
   constexpr int QC = QG < 2 ? QG : 2;
-  const float4 vb4 = ws.vb[lane], vs4 = ws.vs[lane];
-  const float gvb[4] = {vb4.x, vb4.y, vb4.z, vb4.w}, gvs[4] = {vs4.x, vs4.y, vs4.z, vs4.w};
+  float gvb[H][4], gvs[H][4];
+#pragma unroll
+  for (int hh = 0; hh < H; ++hh) {
+    const float4 vb4 = ws.vb[hh][lane], vs4 = ws.vs[hh][lane];
+    gvb[hh][0] = vb4.x; gvb[hh][1] = vb4.y; gvb[hh][2] = vb4.z; gvb[hh][3] = vb4.w;
+    gvs[hh][0] = vs4.x; gvs[hh][1] = vs4.y; gvs[hh][2] = vs4.z; gvs[hh][3] = vs4.w;
+  }
 #pragma unroll
   for (int q0 = 0; q0 < QG; q0 += QC) {
     uint32_t PA[QC][4], PB[QC][4];
@@ -516,23 +541,31 @@ __device__ __forceinline__ void coarse_pair(Codes<CB> (&kc)[2], Codes<CB> &va, C
       sB[j] = get_p(ws.pb[qi] + 4, PB[j]);
       if (!lane) { ws.ls[8 * qi + 2 * J] = make_float2(mA[qi], sA[j]); ws.ls[8 * qi + 2 * J + 1] = make_float2(mB[qi], sB[j]); }
     }
-    float yA[QC][4], yB[QC][4];
-    pv<CB, QC>(PA, va, yA);
-    pv<CB, QC>(PB, vb, yB);
+    float yA[H][QC][4], yB[H][QC][4];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+      pv<CB, QC>(PA, va[hh], yA[hh]);
+      pv<CB, QC>(PB, vb[hh], yB[hh]);
+    }
 #pragma unroll
     for (int j = 0; j < QC; ++j) {
       const int qi = q0 + j;
       const float wsp = fmaf(wA[qi], sA[j], wB[qi] * sB[j]);
       r.l[qi] = fmaf(al[qi], r.l[qi], wsp);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float t = fmaf(wA[qi], yA[j][c], wB[qi] * yB[j][c]);
-        r.o[qi][c] = fmaf(al[qi], r.o[qi][c], fmaf(gvs[c], t, gvb[c] * wsp));
-      }
+      for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float t = fmaf(wA[qi], yA[hh][j][c], wB[qi] * yB[hh][j][c]);
+          r.o[qi][hh][c] = fmaf(al[qi], r.o[qi][hh][c], fmaf(gvs[hh][c], t, gvb[hh][c] * wsp));
+        }
     }
   }
-  load_v<CB>(va, nv);
-  load_v<CB>(vb, nv + RB);
+#pragma unroll
+  for (int hh = 0; hh < H; ++hh) {
+    load_v<CB>(va[hh], nv + hh * RB);
+    load_v<CB>(vb[hh], nv + (H + hh) * RB);
+  }
   __syncwarp();  // pb is rewritten by the next pair
 }
 
@@ -557,16 +590,18 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
     return;
   }
   WarpSlots<QG> &ws = sm.ws[warp];
-  const float (*qs)[D] = sm.u.qs[warp];
+  const float (*qs)[DT] = sm.u.qs[warp];
 
 #pragma unroll
-  for (int qi = 0; qi < QG; ++qi) {  // this warp's q in shared memory
-    const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * D) + lane);
-    float qf[4];
-    bf16x4(qw.x, qw.y, qf);
-    reinterpret_cast<float4 *>(sm.u.qs[warp][qi])[lane] =
-        make_float4(qf[0], qf[1], qf[2], qf[3]);
-  }
+  for (int qi = 0; qi < QG; ++qi)  // this warp's q in shared memory
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+      const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * DT + D * hh) + lane);
+      float qf[4];
+      bf16x4(qw.x, qw.y, qf);
+      reinterpret_cast<float4 *>(sm.u.qs[warp][qi] + D * hh)[lane] =
+          make_float4(qf[0], qf[1], qf[2], qf[3]);
+    }
   __syncwarp();
 
   Run<QG> r;
@@ -574,12 +609,14 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
   for (int qi = 0; qi < QG; ++qi) {
     r.m[qi] = -INFINITY; r.l[qi] = 0.f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) r.o[qi][c] = 0.f;
+    for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) r.o[qi][hh][c] = 0.f;
   }
   int u = cta() * W + warp;
   for (; u < ne; u += nw()) {
     const bool sink = u < na;
-    const size_t eo = (size_t)bh * G * D;
+    const size_t eo = (size_t)bh * G * DT;
     exact_block<QG, Pos>((sink ? a.c.exact_sink_k : a.c.exact_open_k) + eo, (sink ? a.c.exact_sink_v : a.c.exact_open_v) + eo,
                     sink ? u : u - na, sink ? (groups == 1 ? tokens : G) : cnt_open, qs, a.scale_log2, ws.pb, lane, r.m, r.l, r.o);
   }
@@ -589,38 +626,48 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
     // group and by `step` from a group's last pair to the warp's next group; K and V of a pair have their own
     // lane bases (token-major, channel-major), every load an immediate offset from one of them
     int g = 1 + u - ne;
-    const uint8_t *g0 = a.c.coarse + ((size_t)bh * a.hs + (size_t)g * a.gs) * SBG * RB;
-    const uint8_t *pk = g0 + (lane >> 4) * RB + 16 * (lane & 15);
+    // a group's records: SBG sub-blocks of H halves each (RBH bytes a sub-block); pk, pv_: the pair's first half
+    constexpr int RBH = H * RB;
+    const uint8_t *g0 = a.c.coarse + ((size_t)bh * a.hs + (size_t)g * a.gs) * SBG * RBH;
+    const uint8_t *pk = g0 + (lane >> 4) * RBH + 16 * (lane & 15);
     Rec pv_ = rec_at(g0, lane);
-    Codes<CB> kc[2], va, vb;
-    load_k_token<CB>(kc, pk);
-    load_v<CB>(va, pv_);
-    load_v<CB>(vb, pv_ + RB);
+    Codes<CB> kc[H][2], va[H], vb[H];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+      load_k_token<CB>(kc[hh], pk + hh * RB);
+      load_v<CB>(va[hh], pv_ + hh * RB);
+      load_v<CB>(vb[hh], pv_ + (H + hh) * RB);
+    }
     // metadata and lse addresses are derived from g once per group (nothing but the record cursors and the
-    // running softmax is carried across groups)
+    // running softmax is carried across groups); the metadata of half hh: hh KiB into the group's
     auto meta_at = [&](int gg) {
-      return reinterpret_cast<const uint8_t *>(a.c.meta) + ((size_t)(V ? a.vdiv.div(Pos::y_v()) : Pos::y_v()) * a.hs + (size_t)gg * a.gs) * 1024 + 16 * (tid_x() & 31);
+      return reinterpret_cast<const uint8_t *>(a.c.meta) + ((size_t)(V ? a.vdiv.div(Pos::y_v()) : Pos::y_v()) * a.hs + (size_t)gg * a.gs) * (1024 * H) + 16 * (tid_x() & 31);
     };
-    uint4 km = ld128<Pos>(meta_at(g)), vm = ld128<Pos>(meta_at(g) + 512);
+    uint4 km[H], vm[H];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) { km[hh] = ld128<Pos>(meta_at(g) + 1024 * hh); vm[hh] = ld128<Pos>(meta_at(g) + 1024 * hh + 512); }
     GroupState<QG> gs;
     for (;;) {
-      setup_group<CB, FB, QG>(lane, km, vm, qs, a.scale_log2, ws.stage, gs, ws.vb, ws.vs);
+#pragma unroll
+      for (int hh = 0; hh < H; ++hh)
+        setup_group<CB, FB, QG>(lane, km[hh], vm[hh], qs, hh, a.scale_log2, ws.stage[hh], gs, ws.vb[hh], ws.vs[hh]);
       u += nw();
       const bool more = u < units_of<Pos>(a, V ? a.vdiv.div(Pos::y()) : (int)Pos::y());  // (the head again: not kept live)
       // from the group's last pair: the warp's next group, or (after its last group) the following records,
       // which exist (at worst the open group's first two); the next group's metadata comes with them
-      const size_t step = ((size_t)(more ? nw() : 1) * a.gs * SBG - (SBG - 2)) * RB;  // from pair 3 to the next group's pair 0
+      const size_t step = ((size_t)(more ? nw() : 1) * a.gs * SBG - (SBG - 2)) * RBH;  // from pair 3 to the next group's pair 0
       // pairs 0..2 as a loop: an unrolled group lets ptxas overlap neighbouring pairs, whose live state then
       // exceeds the register budget
 #pragma unroll 1
       for (int J = 0; J < 3; ++J) {
-        coarse_pair<CB, QG>(kc, va, vb, pk + 2 * RB, pv_ + 2 * RB, ws, gs, lane, J, r);
-        pk += 2 * RB; pv_ = pv_ + 2 * RB;
+        coarse_pair<CB, QG>(kc, va, vb, pk + 2 * RBH, pv_ + 2 * RBH, ws, gs, lane, J, r);
+        pk += 2 * RBH; pv_ = pv_ + 2 * RBH;
       }
       pk += step; pv_ = pv_ + step;
       {
         const uint8_t *mn = meta_at(more ? g + nw() : g);
-        km = ld128<Pos>(mn); vm = ld128<Pos>(mn + 512);
+#pragma unroll
+        for (int hh = 0; hh < H; ++hh) { km[hh] = ld128<Pos>(mn + 1024 * hh); vm[hh] = ld128<Pos>(mn + 1024 * hh + 512); }
       }
       coarse_pair<CB, QG>(kc, va, vb, pk, pv_, ws, gs, lane, 3, r);
       // lane 8 qi + j stores the group's lse of sub-block j, query qi: one 32-byte sector per query
@@ -641,11 +688,14 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
     if (!lane) { sm.u.merge.m[warp][qi] = r.m[qi]; sm.u.merge.l[warp][qi] = r.l[qi]; }
-    *reinterpret_cast<float4 *>(&sm.u.merge.o[warp][qi][4 * lane]) = make_float4(r.o[qi][0], r.o[qi][1], r.o[qi][2], r.o[qi][3]);
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh)
+      *reinterpret_cast<float4 *>(&sm.u.merge.o[warp][qi][D * hh + 4 * lane]) =
+          make_float4(r.o[qi][hh][0], r.o[qi][hh][1], r.o[qi][hh][2], r.o[qi][hh][3]);
   }
   __syncthreads();
-  for (int i = Pos::tid(); i < QG * D; i += blockDim.x) {
-    const int qi = i / D, ch = i - qi * D;
+  for (int i = Pos::tid(); i < QG * DT; i += blockDim.x) {
+    const int qi = i / DT, ch = i - qi * DT;
     float mx = -INFINITY;
 #pragma unroll
     for (int w = 0; w < W; ++w) mx = fmaxf(mx, sm.u.merge.m[w][qi]);
@@ -656,7 +706,7 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
       ls = fmaf(e, sm.u.merge.l[w][qi], ls); os = fmaf(e, sm.u.merge.o[w][qi][ch], os);
     }
     const int r0 = Pos::y_v() * QG;
-    float *part = a.part + ((size_t)(r0 + qi) * Pos::nx() + Pos::x_v()) * (D + 2);
+    float *part = a.part + ((size_t)(r0 + qi) * Pos::nx() + Pos::x_v()) * (DT + 2);
     part[2 + ch] = os;
     if (!ch) { part[0] = mx; part[1] = ls; }
   }
@@ -664,7 +714,7 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
 // coarse_kernel: flash-decoding pass over the coarse records: per sub-block a DP4A QK^T chain, P quantized to u8 against the sub-block maximum, a DP4A P V chain;
 // writes the closed sub-blocks' log2-mass and one (m, l, o) per CTA. No barrier or atomic in the loop.
 template <int CB, int FB, int QG, bool V>
-__global__ void __launch_bounds__(32 * W, 2) coarse_kernel(const Args a) {
+__global__ void __launch_bounds__(32 * W, MIN_CTAS) coarse_kernel(const Args a) {
   __shared__ SmemCoarse<QG> sm;
   coarse_kernel_item<CB, FB, QG, Grid, V>(a, sm);
 }
@@ -743,6 +793,9 @@ __device__ __forceinline__ void coarse_pair4(Codes<CB> (&kc)[2], Codes<CB> &va, 
 
 template <int CB, int FB, class Pos, bool V = false>
 __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &sm) {
+  // four queries a warp keep their state in shared slots that a head of more than one half does not fit in (48 KB): the host splits such a head's
+  // queries into virtual KV heads of at most two (qg_cap)
+  static_assert(H == 1 || CB < 0, "coarse_kernel4: heads of 128 channels only");  // (CB: fires on instantiation only)
   constexpr int QG = 4, RB = record_bytes<CB>();
   const int lane = Pos::tid() & 31, warp = Pos::tid() >> 5;
   const int vh = Pos::y(), bh = V ? a.vdiv.div(vh) : vh;  // (V: the virtual head's KV head)
@@ -775,7 +828,7 @@ __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &
     for (int qi = 0; qi < QG; ++qi) {
       r.m[qi] = -INFINITY; r.l[qi] = 0.f;
 #pragma unroll
-      for (int c = 0; c < 4; ++c) r.o[qi][c] = 0.f;
+      for (int c = 0; c < 4; ++c) r.o[qi][0][c] = 0.f;
     }
     for (int u = cta() * W + warp; u < ne; u += nw()) {
       const bool sink = u < na;
@@ -786,7 +839,7 @@ __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &
 #pragma unroll
     for (int qi = 0; qi < QG; ++qi) {
       if (!lane) ws.ml[qi] = make_float2(r.m[qi], r.l[qi]);
-      reinterpret_cast<float4 *>(ws.o[qi])[lane] = make_float4(r.o[qi][0], r.o[qi][1], r.o[qi][2], r.o[qi][3]);
+      reinterpret_cast<float4 *>(ws.o[qi])[lane] = make_float4(r.o[qi][0][0], r.o[qi][0][1], r.o[qi][0][2], r.o[qi][0][3]);
     }
     __syncwarp();
   }
@@ -809,10 +862,10 @@ __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &
     for (;;) {
       {
         GroupState<QG> gs;
-        setup_group<CB, FB, QG>(lane, km, vm, sm.qs, a.scale_log2, ws.stage, gs, ws.vb, ws.vs);
+        setup_group<CB, FB, QG>(lane, km, vm, sm.qs, 0, a.scale_log2, ws.stage, gs, ws.vb, ws.vs);
         if (!lane)
 #pragma unroll
-          for (int qi = 0; qi < QG; ++qi) ws.cs[qi] = make_float2(gs.c0[qi], gs.sqc[qi]);
+          for (int qi = 0; qi < QG; ++qi) ws.cs[qi] = make_float2(gs.c0[0][qi], gs.sqc[0][qi]);
         __syncwarp();
       }
       u += nw();
@@ -853,7 +906,7 @@ __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &
       const float e = ml.x == -INFINITY ? 0.f : ex2(ml.x - mx);
       ls = fmaf(e, ml.y, ls); os = fmaf(e, sm.ws[w].o[qi][ch], os);
     }
-    float *part = a.part + ((size_t)(row0() + qi) * P() + cta()) * (D + 2);
+    float *part = a.part + ((size_t)(row0() + qi) * P() + cta()) * (DT + 2);
     part[2 + ch] = os;
     if (!ch) { part[0] = mx; part[1] = ls; }
   }
@@ -868,14 +921,14 @@ __global__ void __launch_bounds__(32 * W, 2) coarse_kernel4(const Args a) {
 // R = log2 sum of the whole row in the partials' units (sum p): coarse partials rescaled to R sum to l = 1.
 // CTA (s, head) lists slice s's refined sub-blocks in sub-block order, so the sums are timing-independent.
 template <int QG, class Pos> __device__ __forceinline__ float row_r(const Args &a, int row, int lane) {
-  const float *part = a.part + (size_t)row * a.ctas * (D + 2);
+  const float *part = a.part + (size_t)row * a.ctas * (DT + 2);
   float mx = -INFINITY;
-  for (int c = lane; c < a.ctas; c += 32) mx = fmaxf(mx, Pos::ro(part + (size_t)c * (D + 2)));
+  for (int c = lane; c < a.ctas; c += 32) mx = fmaxf(mx, Pos::ro(part + (size_t)c * (DT + 2)));
   mx = warp_max(mx);
   float ls = 0.f;
   for (int c = lane; c < a.ctas; c += 32) {
-    const float mc = Pos::ro(part + (size_t)c * (D + 2));
-    if (mc != -INFINITY) ls = fmaf(Pos::ro(part + (size_t)c * (D + 2) + 1), ex2(mc - mx), ls);
+    const float mc = Pos::ro(part + (size_t)c * (DT + 2));
+    if (mc != -INFINITY) ls = fmaf(Pos::ro(part + (size_t)c * (DT + 2) + 1), ex2(mc - mx), ls);
   }
   return mx + lg2(warp_sum(ls));
 }
@@ -953,11 +1006,11 @@ __device__ __forceinline__ void refine_prefix(const Args &a, int vh, int (&pre)[
 }
 
 template <int QG, int Slices = MAX_SLICES> struct SmemRefine {
-  alignas(16) float qs[QG][D];  // q
-  alignas(16) uint32_t stage[W][QG][32];
+  alignas(16) float qs[QG][DT];  // q
+  alignas(16) uint32_t stage[W][H][QG][32];
   alignas(16) uint32_t pb[W][2][QG][4];
   int pre[Slices + 1];
-  alignas(16) float o[W][QG][D];
+  alignas(16) float o[W][QG][DT];
   float l[W][QG];
 };
 
@@ -985,30 +1038,34 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
 
   if (warp == 1)
 #pragma unroll
-    for (int qi = 0; qi < QG; ++qi) {
-      const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * D) + lane);
-      float qf[4];
-      bf16x4(qw.x, qw.y, qf);
-      reinterpret_cast<float4 *>(sm.qs[qi])[lane] =
-          make_float4(qf[0], qf[1], qf[2], qf[3]);
-    }
+    for (int qi = 0; qi < QG; ++qi)
+#pragma unroll
+      for (int hh = 0; hh < H; ++hh) {
+        const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * DT + D * hh) + lane);
+        float qf[4];
+        bf16x4(qw.x, qw.y, qf);
+        reinterpret_cast<float4 *>(sm.qs[qi] + D * hh)[lane] =
+            make_float4(qf[0], qf[1], qf[2], qf[3]);
+      }
   if (!warp) refine_prefix<Pos>(a, vh, sm.pre);
   __syncthreads();
   const int total = sm.pre[a.nslices];
 
-  float dl[QG], dob[QG][4];
+  float dl[QG], dob[QG][H][4];
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
     dl[qi] = 0.f;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) dob[qi][c] = 0.f;
+    for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) dob[qi][hh][c] = 0.f;
   }
   const size_t head = (size_t)bh * a.hs;  // in units
   const int *items = a.items + (size_t)vh * a.nslices * SLICE;
   const uint8_t *meta = reinterpret_cast<const uint8_t *>(a.c.meta) + 16 * lane;
   // software pipeline: the stream's next item (its index, records and metadata) is requested before this one
   // is computed
-  struct Load { int it; Codes<CB> kc, vc; Codes<FB> kf, vf; uint4 km, vm; };
+  struct Load { int it; Codes<CB> kc[H], vc[H]; Codes<FB> kf[H], vf[H]; uint4 km[H], vm[H]; };
   int s = 0;
   auto item_at = [&](int k) {
     if constexpr (Slices == 1) return Pos::ro(items + k);
@@ -1019,11 +1076,14 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
   };
   auto fetch = [&](Load &L, int it) {
     const int sb = it >> 4;
-    const size_t unit = head + (size_t)(sb / SBG) * a.gs, rec = unit * SBG + sb % SBG;
-    const Rec cp = rec_at(a.c.coarse + rec * RC, lane), fp = rec_at(a.c.fine + rec * RF, lane);
-    load_k<CB>(L.kc, cp.p, lane); load_k<FB>(L.kf, fp.p, lane);
-    load_v<CB>(L.vc, cp); load_v<FB>(L.vf, fp);
-    L.km = ld128<Pos>(meta + unit * 1024); L.vm = ld128<Pos>(meta + unit * 1024 + 512);
+    const size_t unit = head + (size_t)(sb / SBG) * a.gs, rec = (unit * SBG + sb % SBG) * H;  // (half hh: record rec + hh)
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+      const Rec cp = rec_at(a.c.coarse + (rec + hh) * RC, lane), fp = rec_at(a.c.fine + (rec + hh) * RF, lane);
+      load_k<CB>(L.kc[hh], cp.p, lane); load_k<FB>(L.kf[hh], fp.p, lane);
+      load_v<CB>(L.vc[hh], cp); load_v<FB>(L.vf[hh], fp);
+      L.km[hh] = ld128<Pos>(meta + unit * (1024 * H) + 1024 * hh); L.vm[hh] = ld128<Pos>(meta + unit * (1024 * H) + 1024 * hh + 512);
+    }
     L.it = it;
   };
   Load nx;
@@ -1033,19 +1093,24 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
     const Load cur = nx;
     if (k + ns() < total) fetch(nx, item_at(k + ns()));
     const int it = cur.it;
-    const Codes<CB> &kc = cur.kc, &vc = cur.vc;
-    const Codes<FB> &kf = cur.kf, &vf = cur.vf;
-    const uint4 vm = cur.vm;
     GroupState<QG> gs;
-    setup_group<CB, FB, QG>(lane, cur.km, vm, sm.qs, a.scale_log2, sm.stage[warp], gs);
-    float xh[QG], xl[QG];
-    qk<CB, QG>(sm.stage[warp], half, kc, xh);
-    qk<FB, QG>(sm.stage[warp], half, kf, xl);
+    float xh[H][QG], xl[H][QG];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+      setup_group<CB, FB, QG>(lane, cur.km[hh], cur.vm[hh], sm.qs, hh, a.scale_log2, sm.stage[warp][hh], gs);
+      qk<CB, QG>(sm.stage[warp][hh], half, cur.kc[hh], xh[hh]);
+      qk<FB, QG>(sm.stage[warp][hh], half, cur.kf[hh], xl[hh]);
+    }
     float wc[QG], wf[QG];
 #pragma unroll
     for (int qi = 0; qi < QG; ++qi) {
-      const float sc = fmaf(gs.sqc[qi], xh[qi], gs.c0[qi]);
-      const float sf = fmaf(gs.sq[qi], fmaf((float)(1 << FB), xh[qi], xl[qi]), gs.qb[qi]);
+      float sc = fmaf(gs.sqc[0][qi], xh[0][qi], gs.c0[0][qi]);
+      float sf = fmaf(gs.sq[0][qi], fmaf((float)(1 << FB), xh[0][qi], xl[0][qi]), gs.qb[0][qi]);
+#pragma unroll
+      for (int hh = 1; hh < H; ++hh) {  // the halves' scores add before the softmax
+        sc += fmaf(gs.sqc[hh][qi], xh[hh][qi], gs.c0[hh][qi]);
+        sf += fmaf(gs.sq[hh][qi], fmaf((float)(1 << FB), xh[hh][qi], xl[hh][qi]), gs.qb[hh][qi]);
+      }
       const float mc = max16(sc), mf = max16(sf);
       put_p(sm.pb[warp][0][qi], sc, mc, lane);
       put_p(sm.pb[warp][1][qi], sf, mf, lane);
@@ -1058,22 +1123,25 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
     float spc[QG], spf[QG];
 #pragma unroll
     for (int qi = 0; qi < QG; ++qi) { spc[qi] = get_p(sm.pb[warp][0][qi], Pc[qi]); spf[qi] = get_p(sm.pb[warp][1][qi], Pf[qi]); }
-    float yc[QG][4], yhf[QG][4], ylf[QG][4];
-    pv<CB, QG>(Pc, vc, yc);
-    pv<CB, QG>(Pf, vc, yhf);
-    pv<FB, QG>(Pf, vf, ylf);
-    float vb[4], vs[4];
-    bf16x4(vm.x, vm.y, vb); bf16x4(vm.z, vm.w, vs);
 #pragma unroll
-    for (int qi = 0; qi < QG; ++qi) {
-      dl[qi] += fmaf(wf[qi], spf[qi], -wc[qi] * spc[qi]);
+    for (int qi = 0; qi < QG; ++qi) dl[qi] += fmaf(wf[qi], spf[qi], -wc[qi] * spc[qi]);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float vhi = vs[c] * ((1 << FB) * v_unscale<CB>(c));
-        const float fine = fmaf(vb[c], spf[qi], fmaf(vhi, yhf[qi][c], vs[c] * v_unscale<FB>(c) * ylf[qi][c]));
-        const float coarse = fmaf(fmaf(vs[c], HOFF, vb[c]), spc[qi], vhi * yc[qi][c]);
-        dob[qi][c] += fmaf(wf[qi], fine, -wc[qi] * coarse);
-      }
+    for (int hh = 0; hh < H; ++hh) {  // P applies to the V of every half
+      float yc[QG][4], yhf[QG][4], ylf[QG][4];
+      pv<CB, QG>(Pc, cur.vc[hh], yc);
+      pv<CB, QG>(Pf, cur.vc[hh], yhf);
+      pv<FB, QG>(Pf, cur.vf[hh], ylf);
+      float vb[4], vs[4];
+      bf16x4(cur.vm[hh].x, cur.vm[hh].y, vb); bf16x4(cur.vm[hh].z, cur.vm[hh].w, vs);
+#pragma unroll
+      for (int qi = 0; qi < QG; ++qi)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float vhi = vs[c] * ((1 << FB) * v_unscale<CB>(c));
+          const float fine = fmaf(vb[c], spf[qi], fmaf(vhi, yhf[qi][c], vs[c] * v_unscale<FB>(c) * ylf[qi][c]));
+          const float coarse = fmaf(fmaf(vs[c], HOFF, vb[c]), spc[qi], vhi * yc[qi][c]);
+          dob[qi][hh][c] += fmaf(wf[qi], fine, -wc[qi] * coarse);
+        }
     }
     __syncwarp();  // stage and pb are rewritten by the next item
   }
@@ -1082,22 +1150,24 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
 #pragma unroll
   for (int qi = 0; qi < QG; ++qi) {
     if (!lane) sm.l[warp][qi] = dl[qi];
-    *reinterpret_cast<float4 *>(&sm.o[warp][qi][4 * lane]) = make_float4(dob[qi][0], dob[qi][1], dob[qi][2], dob[qi][3]);
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh)
+      *reinterpret_cast<float4 *>(&sm.o[warp][qi][D * hh + 4 * lane]) = make_float4(dob[qi][hh][0], dob[qi][hh][1], dob[qi][hh][2], dob[qi][hh][3]);
   }
   __syncthreads();
-  for (int i = Pos::tid(); i < QG * D; i += blockDim.x) {
-    const int qi = i / D, ch = i - qi * D;
+  for (int i = Pos::tid(); i < QG * DT; i += blockDim.x) {
+    const int qi = i / DT, ch = i - qi * DT;
     float os = 0.f, ls = 0.f;
 #pragma unroll
     for (int w = 0; w < W; ++w) { os += sm.o[w][qi][ch]; ls += sm.l[w][qi]; }
-    float *dp = a.dpart + ((size_t)(row0() + qi) * P() + cta()) * (D + 1);
+    float *dp = a.dpart + ((size_t)(row0() + qi) * P() + cta()) * (DT + 1);
     dp[1 + ch] = os;
     if (!ch) dp[0] = ls;
   }
 }
 // refine_kernel: the list's items, strided over the warps: the correction exact - coarse of K and V, weighted 2^(m_block - R), one correction partial per CTA
 template <int CB, int FB, int QG, bool V, int Slices = MAX_SLICES>
-__global__ void __launch_bounds__(32 * W, 2) refine_kernel(const Args a) {
+__global__ void __launch_bounds__(32 * W, MIN_CTAS) refine_kernel(const Args a) {
   __shared__ SmemRefine<QG, Slices> sm;
   refine_kernel_item<CB, FB, QG, Grid, V, Slices>(a, sm);
 }
@@ -1121,6 +1191,7 @@ using SmemRefine4 = SmemRefine4Storage<MAX_SLICES>;
 
 template <int CB, int FB, class Pos, bool V = false, int Slices = MAX_SLICES>
 __device__ __forceinline__ void refine_kernel4_item(const Args &a, SmemRefine4Storage<Slices> &sm) {
+  static_assert(H == 1 || CB < 0, "refine_kernel4: heads of 128 channels only (see coarse_kernel4_item)");
   constexpr int QG = 4, RC = record_bytes<CB>(), RF = record_bytes<FB>();
   constexpr float HOFF = .5f * ((1 << FB) - 1);
   const int lane = Pos::tid() & 31, warp = Pos::tid() >> 5, half = lane >> 4;
@@ -1186,10 +1257,10 @@ __device__ __forceinline__ void refine_kernel4_item(const Args &a, SmemRefine4St
       if (!((cur.it >> q0) & 3)) continue;  // warp-uniform: neither query of this half refines the item
       {
         GroupState<2> gs;
-        setup_group<CB, FB, 2>(lane, cur.km, cur.vm, sm.qs + q0, a.scale_log2, ws.stage + q0, gs);
+        setup_group<CB, FB, 2>(lane, cur.km, cur.vm, sm.qs + q0, 0, a.scale_log2, ws.stage + q0, gs);
         if (!lane)
 #pragma unroll
-          for (int j = 0; j < 2; ++j) ws.gq[q0 + j] = make_float4(gs.sq[j], gs.qb[j], gs.c0[j], gs.sqc[j]);
+          for (int j = 0; j < 2; ++j) ws.gq[q0 + j] = make_float4(gs.sq[0][j], gs.qb[0][j], gs.c0[0][j], gs.sqc[0][j]);
         __syncwarp();
       }
       float xh[2], xl[2];
@@ -1244,7 +1315,7 @@ __device__ __forceinline__ void refine_kernel4_item(const Args &a, SmemRefine4St
     float os = 0.f, ls = 0.f;
 #pragma unroll
     for (int w = 0; w < W; ++w) { os += sm.ws[w].o[qi][ch]; ls += sm.ws[w].dl[qi]; }
-    float *dp = a.dpart + ((size_t)(row0() + qi) * P() + cta()) * (D + 1);
+    float *dp = a.dpart + ((size_t)(row0() + qi) * P() + cta()) * (DT + 1);
     dp[1 + ch] = os;
     if (!ch) dp[0] = ls;
   }
@@ -1258,7 +1329,7 @@ __global__ void __launch_bounds__(32 * W, 2) refine_kernel4(const Args a) {
 // ---- final combine ----------------------------------------------------------------------------------
 // One CTA per (batch, KV head, query, slice of MC channels), splitting the row over SMs by channel; the grid does not depend on the context.
 // Thread (g, ch) sums the partials of the CTAs g, g + MG, ...; the MU loads of a round are in flight together.
-constexpr int MC = 16, MG = 16, MU = 9, MSLICES = D / MC;
+constexpr int MC = 16, MG = 16, MU = 9, MSLICES = DT / MC;
 struct SmemMerge {
   float o[MG][MC], l[MG];
 };
@@ -1268,15 +1339,15 @@ __device__ __forceinline__ void merge_kernel_item(const Args &a, SmemMerge &sm) 
   const int bh = Pos::y();
   const int row = bh * QG + Pos::x() / MSLICES, col = (Pos::x() % MSLICES) * MC + ch, P = a.rctas;
   const float Rq = Pos::ro(a.row_lse + row);
-  const float *part = a.part + (size_t)row * a.ctas * (D + 2);
-  const float *dp = a.dpart + (size_t)row * P * (D + 1);
+  const float *part = a.part + (size_t)row * a.ctas * (DT + 2);
+  const float *dp = a.dpart + (size_t)row * P * (DT + 1);
   float O = 0.f, L = 0.f;
   for (int r = g; r < max(a.ctas, P); r += MU * MG) {
     float mc[MU], lc[MU], oc[MU], ld[MU], od[MU];
 #pragma unroll
     for (int u = 0; u < MU; ++u) {
       const int c = r + u * MG;
-      const float *pc = part + (size_t)min(c, a.ctas - 1) * (D + 2), *dc = dp + (size_t)min(c, P - 1) * (D + 1);
+      const float *pc = part + (size_t)min(c, a.ctas - 1) * (DT + 2), *dc = dp + (size_t)min(c, P - 1) * (DT + 1);
       const float f = c < P ? 1.f : 0.f;
       mc[u] = c < a.ctas ? __ldcg(pc) : -INFINITY; lc[u] = __ldcg(pc + 1); oc[u] = __ldcg(pc + 2 + col);
       ld[u] = f * __ldcg(dc); od[u] = f * __ldcg(dc + 1 + col);
@@ -1295,7 +1366,7 @@ __device__ __forceinline__ void merge_kernel_item(const Args &a, SmemMerge &sm) 
     float s = 0.f, n = 0.f;
 #pragma unroll
     for (int w = 0; w < MG; ++w) { s += sm.o[w][ch]; n += sm.l[w]; }
-    a.out[(size_t)row * D + col] = to_bf16(__fdividef(s, n));  // (a reciprocal and a multiply: n is far from 2^126)
+    a.out[(size_t)row * DT + col] = to_bf16(__fdividef(s, n));  // (a reciprocal and a multiply: n is far from 2^126)
   }
 }
 // merge_kernel: coarse partials and corrections into the BF16 output
@@ -1388,13 +1459,17 @@ template <int CB, int FB> cudaError_t launch(const Args &a, int bound, cudaStrea
     switch (qg) {
       case 1: return launch_qg<CB, FB, 1, false>(a, bound, stream);
       case 2: return launch_qg<CB, FB, 2, false>(a, bound, stream);
-      default: return launch_qg<CB, FB, 4, false>(a, bound, stream);
+      default:
+        if constexpr (H == 1) return launch_qg<CB, FB, 4, false>(a, bound, stream);
+        else return cudaErrorInvalidValue;  // (decode_group: a wider head takes at most two queries)
     }
   }
   switch (qg) {
     case 1: return launch_qg<CB, FB, 1, true>(a, bound, stream);
     case 2: return launch_qg<CB, FB, 2, true>(a, bound, stream);
-    default: return launch_qg<CB, FB, 4, true>(a, bound, stream);
+    default:
+      if constexpr (H == 1) return launch_qg<CB, FB, 4, true>(a, bound, stream);
+      else return cudaErrorInvalidValue;
   }
 }
 
@@ -1480,12 +1555,17 @@ inline int decode_passes(const Args &input, const void *scratch, mlops_fbla_item
   char ce[160], re[160];
   auto describe = [&](auto slices) {
     constexpr int NS = decltype(slices)::value;
-    if (qg == 4) {  // four queries a warp: the coarse and refine passes' own kernels
-      snprintf(ce, sizeof ce, "mlops_fbla_detail::coarse_kernel4_item<%d, %d, mlops_fbla::Pos, %s>", CB, FB, v ? "true" : "false");
-      snprintf(re, sizeof re, "mlops_fbla_detail::refine_kernel4_item<%d, %d, mlops_fbla::Pos, %s, %d>", CB, FB, v ? "true" : "false", NS);
-      if (v) coarse_refine(coarse_kernel4<CB, FB, true>, refine_kernel4<CB, FB, true, NS>, sizeof(SmemCoarse4), sizeof(SmemRefine4Storage<NS>), ce, re);
-      else coarse_refine(coarse_kernel4<CB, FB, false>, refine_kernel4<CB, FB, false, NS>, sizeof(SmemCoarse4), sizeof(SmemRefine4Storage<NS>), ce, re);
-    } else {
+    bool four = false;  // four queries a warp: the coarse and refine passes' own kernels (heads of 128 channels only: decode_group)
+    if constexpr (H == 1) {
+      four = qg == 4;
+      if (four) {
+        snprintf(ce, sizeof ce, "mlops_fbla_detail::coarse_kernel4_item<%d, %d, mlops_fbla::Pos, %s>", CB, FB, v ? "true" : "false");
+        snprintf(re, sizeof re, "mlops_fbla_detail::refine_kernel4_item<%d, %d, mlops_fbla::Pos, %s, %d>", CB, FB, v ? "true" : "false", NS);
+        if (v) coarse_refine(coarse_kernel4<CB, FB, true>, refine_kernel4<CB, FB, true, NS>, sizeof(SmemCoarse4), sizeof(SmemRefine4Storage<NS>), ce, re);
+        else coarse_refine(coarse_kernel4<CB, FB, false>, refine_kernel4<CB, FB, false, NS>, sizeof(SmemCoarse4), sizeof(SmemRefine4Storage<NS>), ce, re);
+      }
+    }
+    if (!four) {
       snprintf(ce, sizeof ce, "mlops_fbla_detail::coarse_kernel_item<%d, %d, %d, mlops_fbla::Pos, %s>", CB, FB, qg,
                v ? "true" : "false");
       snprintf(re, sizeof re, "mlops_fbla_detail::refine_kernel_item<%d, %d, %d, mlops_fbla::Pos, %s, %d>", CB, FB, qg,

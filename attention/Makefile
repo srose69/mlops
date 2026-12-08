@@ -38,8 +38,10 @@ $(1)/fbla_inst_4p2_d$(3).o: fbla/src/fbla_inst.cu $(HDRS) | $(1)
 endef
 define LIBRARY  # $(1) = object dir, $(2) = architecture flags
 # the dimensions of the dispatcher: a macro that calls X(d, ...) for each of them (nvcc splits -D at commas, so a header)
-$(1)/fbla_dims.h: Makefile | $(1)
-	printf '#define MLOPS_FBLA_DIMS(X, ...) $(foreach d,$(DIMS),X($(d), __VA_ARGS__))\n' > $$@
+# (rewritten only when DIMS changed it: the dispatcher is rebuilt with the dimensions of the call)
+$(1)/fbla_dims.h: FORCE | $(1)
+	printf '#define MLOPS_FBLA_DIMS(X, ...) $(foreach d,$(DIMS),X($(d), __VA_ARGS__))\n' > $$@.new
+	cmp -s $$@.new $$@ && rm -f $$@.new || mv $$@.new $$@
 $(1)/fbla_dispatch.o: fbla/src/fbla_dispatch.cu $(HDRS) $(1)/fbla_dims.h | $(1)
 	$(NVCC) $(FLAGS) -I$(1) $(2) -c -o $$@ $$<
 $(1)/libmlops_attention.a: $(foreach o,$(OBJS),$(1)/$(o).o)
@@ -107,4 +109,5 @@ install: $(OBJDIR)/libmlops_attention.a
 clean:
 	rm -rf out
 
-.PHONY: all lib test-bin bench-bin test run-test_fbla run-test_items bench install clean
+FORCE:
+.PHONY: FORCE all lib test-bin bench-bin test run-test_fbla run-test_items bench install clean

@@ -19,9 +19,9 @@ namespace mlops_fbla_detail {
 // or the group that was open before the chunk.
 __device__ __forceinline__ const uint16_t *token_row(const uint16_t *sink, const uint16_t *open, const uint16_t *in,
                                                     int n0, int pos) {
-  if (pos >= n0) return in + (size_t)(pos - n0) * D;
-  if (pos < G) return sink + (size_t)pos * D;
-  return open + (size_t)(pos - (n0 - 1) / G * G) * D;
+  if (pos >= n0) return in + (size_t)(pos - n0) * DT;
+  if (pos < G) return sink + (size_t)pos * DT;
+  return open + (size_t)(pos - (n0 - 1) / G * G) * DT;
 }
 
 // x rounded to BF16 toward -inf (up = false) or +inf: round to nearest, then one step if that went the wrong way
@@ -64,61 +64,67 @@ template <int CB, int FB, int T, class Pos = Grid>
 __device__ __forceinline__ void close_group(const PrefillArgs &a, int n0, int g, int bh, uint8_t (&code)[2][G][D]) {
   constexpr int RC = record_bytes<CB>(), RF = record_bytes<FB>();
   const int c = Pos::tid();
-  const size_t eh = (size_t)bh * G * D, ih = (size_t)bh * a.count * D;
+  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
   const size_t unit = (size_t)bh * a.hs + (size_t)g * a.gs;
-  uint16_t *meta = const_cast<uint16_t *>(a.c.meta) + unit * 512;
+  uint16_t *meta = const_cast<uint16_t *>(a.c.meta) + unit * 512 * H;
   if (a.c.tc_images && c == 0) *image_flag(a.c, unit) = 0u;  // its image is stale
+  // The halves one after the other through the same code buffer: half hh is the channels hh D .. hh D + D - 1 of every row.
+  for (int hh = 0; hh < H; ++hh) {
+    if (hh) __syncthreads();  // the previous half's records have read the codes
 #pragma unroll
-  for (int x = 0; x < (T == D || c < D ? 2 : 0); ++x) {
-    const uint16_t *sink = (x ? a.c.exact_sink_v : a.c.exact_sink_k) + eh;
-    const uint16_t *open = (x ? a.c.exact_open_v : a.c.exact_open_k) + eh;
-    const uint16_t *in = (x ? a.v : a.k) + ih;
-    float lo = INFINITY, hi = -INFINITY;
-    for (int t = 0; t < G; ++t) {
-      const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + c));
-      lo = fminf(lo, e); hi = fmaxf(hi, e);
-    }
-    const uint16_t ub = bf16_dir(lo, false);
-    const float base = bf16(ub);
-    const uint16_t us = bf16_dir(__fmul_rn(__fsub_rn(hi, base), 1.f / 63.f), true);
-    const float step = bf16(us), inv = step > 0.f ? __frcp_rn(step) : 0.f;
-    for (int t = 0; t < G; ++t) {
-      const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + c));
-      const float r = rintf(__fmul_rn(__fsub_rn(e, base), inv));
-      code[x][t][c] = (uint8_t)fminf(fmaxf(r, 0.f), 63.f);
-    }
-    meta[256 * x + 8 * (c >> 2) + (c & 3)] = ub;      // lane c / 4: four bases, four steps
-    meta[256 * x + 8 * (c >> 2) + 4 + (c & 3)] = us;
-  }
-  __syncthreads();
-  // records: K code (lane l, slot s, byte b) = channel 64 (l / 16) + 4 s + b of token l % 16; V code = channel
-  // 4 l + v_channel(s) of token 4 v_quad(s) + b (the plane's own slot order)
-  const size_t sb0 = unit * SBG;
-  for (int wi = Pos::tid(); wi < SBG * (RC + RF) / 4; wi += blockDim.x) {
-    const bool fine = wi >= SBG * RC / 4;
-    const int ow = fine ? 4 * wi - SBG * RC : 4 * wi, jj = ow / (fine ? RF : RC), o = ow - jj * (fine ? RF : RC);
-    const uint8_t (*ck)[D] = code[0] + 16 * jj, (*cv)[D] = code[1] + 16 * jj;
-    uint32_t word = 0;
-#pragma unroll
-    for (int b4 = 0; b4 < 4; ++b4) {
-      uint32_t byte;
-      if (fine) {
-        auto part = [&](int t, int l, int s, int b) -> uint32_t {
-          const uint8_t e = t ? cv[4 * v_quad<FB>(s) + b][4 * l + v_channel<FB>(s)] : ck[l & 15][64 * (l >> 4) + 4 * s + b];
-          return e & ((1u << FB) - 1u);
-        };
-        byte = record_byte<FB>(o + b4, part);
-      } else {
-        auto part = [&](int t, int l, int s, int b) -> uint32_t {
-          const uint8_t e = t ? cv[4 * v_quad<CB>(s) + b][4 * l + v_channel<CB>(s)] : ck[l & 15][64 * (l >> 4) + 4 * s + b];
-          return (uint32_t)e >> FB;
-        };
-        byte = record_byte<CB>(o + b4, part);
+    for (int x = 0; x < (T == D || c < D ? 2 : 0); ++x) {
+      const uint16_t *sink = (x ? a.c.exact_sink_v : a.c.exact_sink_k) + eh;
+      const uint16_t *open = (x ? a.c.exact_open_v : a.c.exact_open_k) + eh;
+      const uint16_t *in = (x ? a.v : a.k) + ih;
+      const int ch = hh * D + c;
+      float lo = INFINITY, hi = -INFINITY;
+      for (int t = 0; t < G; ++t) {
+        const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + ch));
+        lo = fminf(lo, e); hi = fmaxf(hi, e);
       }
-      word |= byte << (8 * b4);
+      const uint16_t ub = bf16_dir(lo, false);
+      const float base = bf16(ub);
+      const uint16_t us = bf16_dir(__fmul_rn(__fsub_rn(hi, base), 1.f / 63.f), true);
+      const float step = bf16(us), inv = step > 0.f ? __frcp_rn(step) : 0.f;
+      for (int t = 0; t < G; ++t) {
+        const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + ch));
+        const float r = rintf(__fmul_rn(__fsub_rn(e, base), inv));
+        code[x][t][c] = (uint8_t)fminf(fmaxf(r, 0.f), 63.f);
+      }
+      meta[512 * hh + 256 * x + 8 * (c >> 2) + (c & 3)] = ub;      // lane c / 4: four bases, four steps
+      meta[512 * hh + 256 * x + 8 * (c >> 2) + 4 + (c & 3)] = us;
     }
-    uint8_t *plane = const_cast<uint8_t *>(fine ? a.c.fine : a.c.coarse) + (sb0 + jj) * (fine ? RF : RC);
-    *reinterpret_cast<uint32_t *>(plane + o) = word;
+    __syncthreads();
+    // records: K code (lane l, slot s, byte b) = channel 64 (l / 16) + 4 s + b of token l % 16; V code = channel
+    // 4 l + v_channel(s) of token 4 v_quad(s) + b (the plane's own slot order)
+    const size_t sb0 = unit * SBG;
+    for (int wi = Pos::tid(); wi < SBG * (RC + RF) / 4; wi += blockDim.x) {
+      const bool fine = wi >= SBG * RC / 4;
+      const int ow = fine ? 4 * wi - SBG * RC : 4 * wi, jj = ow / (fine ? RF : RC), o = ow - jj * (fine ? RF : RC);
+      const uint8_t (*ck)[D] = code[0] + 16 * jj, (*cv)[D] = code[1] + 16 * jj;
+      uint32_t word = 0;
+#pragma unroll
+      for (int b4 = 0; b4 < 4; ++b4) {
+        uint32_t byte;
+        if (fine) {
+          auto part = [&](int t, int l, int s, int b) -> uint32_t {
+            const uint8_t e = t ? cv[4 * v_quad<FB>(s) + b][4 * l + v_channel<FB>(s)] : ck[l & 15][64 * (l >> 4) + 4 * s + b];
+            return e & ((1u << FB) - 1u);
+          };
+          byte = record_byte<FB>(o + b4, part);
+        } else {
+          auto part = [&](int t, int l, int s, int b) -> uint32_t {
+            const uint8_t e = t ? cv[4 * v_quad<CB>(s) + b][4 * l + v_channel<CB>(s)] : ck[l & 15][64 * (l >> 4) + 4 * s + b];
+            return (uint32_t)e >> FB;
+          };
+          byte = record_byte<CB>(o + b4, part);
+        }
+        word |= byte << (8 * b4);
+      }
+      // the record of sub-block jj of half hh: the (jj H + hh)-th of the group's
+      uint8_t *plane = const_cast<uint8_t *>(fine ? a.c.fine : a.c.coarse) + ((sb0 + jj) * H + hh) * (fine ? RF : RC);
+      *reinterpret_cast<uint32_t *>(plane + o) = word;
+    }
   }
 }
 
@@ -144,17 +150,18 @@ template <class Pos = Grid>
 __device__ __forceinline__ void finish_item(const PrefillArgs &a) {
   const int bh = Pos::x(), n0 = n0_of<Pos>(a, bh), n1 = n0 + count_of<Pos>(a), gl = (n1 - 1) / G;
   const bool fresh = n0 == 0 || (n0 - 1) / G != gl;  // the open group is a new one
-  const size_t eh = (size_t)bh * G * D, ih = (size_t)bh * a.count * D;
+  constexpr int RV = DT / 8;  // uint4 per token row
+  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
 #pragma unroll
   for (int x = 0; x < 2; ++x) {
     const uint4 *in = reinterpret_cast<const uint4 *>((x ? a.v : a.k) + ih);
     uint4 *open = reinterpret_cast<uint4 *>(const_cast<uint16_t *>(x ? a.c.exact_open_v : a.c.exact_open_k) + eh);
     uint4 *sink = reinterpret_cast<uint4 *>(const_cast<uint16_t *>(x ? a.c.exact_sink_v : a.c.exact_sink_k) + eh);
-    for (int e = threadIdx.x; e < G * 16; e += blockDim.x) {  // 16 uint4 per token row
-      const int t = e >> 4, pos = gl * G + t;
-      if (pos >= n0 && pos < n1) open[e] = InputLoad<Pos>::get(in + (size_t)(pos - n0) * 16 + (e & 15));
+    for (int e = threadIdx.x; e < G * RV; e += blockDim.x) {
+      const int t = e / RV, pos = gl * G + t;
+      if (pos >= n0 && pos < n1) open[e] = InputLoad<Pos>::get(in + (size_t)(pos - n0) * RV + (e % RV));
       else if (fresh && pos >= n1) open[e] = make_uint4(0u, 0u, 0u, 0u);
-      if (t >= n0 && t < n1) sink[e] = InputLoad<Pos>::get(in + (size_t)(t - n0) * 16 + (e & 15));
+      if (t >= n0 && t < n1) sink[e] = InputLoad<Pos>::get(in + (size_t)(t - n0) * RV + (e % RV));
     }
   }
 }
