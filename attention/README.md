@@ -184,11 +184,14 @@ tells which. A smaller head is padded with zero channels by the caller (the cach
 128, 192 to 256); `scale` is the model's (the default `1 / sqrt(head_dim)` is for the dimension built).
 
 What 256 has: decode (the queries of a KV head in virtual heads of two), the writers (append, prefill chunks), the
-DP4A prefill, the fused step input (`qkv_at`, `qkv_prefill_at`), all tested against the float64 model or bit for bit
-(`test_fbla`, which runs the 256 cases when the library has the dimension). What it has not: the tensor-core
-prefill (a head above 128 channels prefills on the DP4A kernel on every card: the tensor-core kernel already uses
-254 registers at 128 channels, the second half needs its own design), the work items of `mlops_fbla_items.h`
-(`test_items` is 128 only), 384 and 512 channels (shared memory of the decode kernels), the Python package.
+prefill on DP4A and on tensor cores (sm_80 .. sm_89: its own kernel, one CTA per q head and output half, the K of
+both halves in a slot; about 2.2x the DP4A kernel on an RTX 4080, `MLOPS_FBLA_TC_WIDE=0` turns it off), the fused
+step input (`qkv_at`, `qkv_prefill_at`), all tested against the float64 model or bit for bit (`test_fbla`, which
+runs the 256 cases when the library has the dimension; on sm_61 and sm_89). What it has not: the tensor-core
+prefill on sm_75 (DP4A there), the work items of `mlops_fbla_items.h` (`test_items` is 128 only), 384 and 512
+channels (shared memory of the decode kernels), the Python package. The tensor-core prefill of 256 channels does
+0.4x the 128-channel kernel's flops per second (QK is done by each of the two CTAs of a q head; q and the
+metadata come from memory): room to tune.
 
 ## License
 
