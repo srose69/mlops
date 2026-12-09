@@ -173,6 +173,23 @@ controls and must fail.
 `--readonly-control` enables publication with deliberately incoherent input loads: a mismatch demonstrates the
 problem, while exit 77 means no stale read was observed on that run and establishes no coherence guarantee.
 
+## Head dimensions
+
+The format's unit is a half of 128 channels. A head of 256 channels is two halves that share the softmax: a group's
+records are `k` of each sub-block's (the record of sub-block j, half h is the (j k + h)-th), its metadata `k` KiB,
+the BF16 rows are `head_dim` channels. q is quantized per half; the scores of the halves add before the softmax and
+its weights apply to the V of every half. `mlops_fbla_config.head_dim` (0 is 128) selects the implementation; the
+library has the dimensions of `DIMS` (default `128`; `make lib DIMS="128 256"`), `mlops_fbla_head_dim_supported`
+tells which. A smaller head is padded with zero channels by the caller (the cache grows with the padding; 64 and 80 to
+128, 192 to 256); `scale` is the model's (the default `1 / sqrt(head_dim)` is for the dimension built).
+
+What 256 has: decode (the queries of a KV head in virtual heads of two), the writers (append, prefill chunks), the
+DP4A prefill, the fused step input (`qkv_at`, `qkv_prefill_at`), all tested against the float64 model or bit for bit
+(`test_fbla`, which runs the 256 cases when the library has the dimension). What it has not: the tensor-core
+prefill (a head above 128 channels prefills on the DP4A kernel on every card: the tensor-core kernel already uses
+254 registers at 128 channels, the second half needs its own design), the work items of `mlops_fbla_items.h`
+(`test_items` is 128 only), 384 and 512 channels (shared memory of the decode kernels), the Python package.
+
 ## License
 
 GNU AGPL v3 with the Linking and Attribution Exception ([NOTICE](../NOTICE)).
