@@ -784,7 +784,7 @@ struct TcSplitLayout {
   size_t ml_bytes, output_bytes, output_offset, bytes;
   static TcSplitLayout make(int heads, int count, int splits) {
     const size_t rows = (size_t)heads * count * splits;
-    const size_t ml = rows * sizeof(float2), output = rows * D * sizeof(float);
+    const size_t ml = rows * sizeof(float2), output = rows * DT * sizeof(float);
     const size_t offset = (ml + 255) & ~size_t(255);
     return {ml, output, offset, offset + output};
   }
@@ -818,6 +818,14 @@ class StreamWorkspace {
 
 cudaError_t launch_tc_attention(const PrefillArgs &a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff, int groups,
                                 int nblk, cudaStream_t stream);
+// the tensor-core attention kernel of this head dimension (a head of H halves has its own: tensors/prefill_tc.cuh)
+#if MLOPS_FBLA_D > 128
+#define MLOPS_FBLA_TC_KERNEL(g) tc::prefill_tc_wide_kernel<g>
+#else
+#define MLOPS_FBLA_TC_KERNEL(g) tc::prefill_tc_kernel<g>
+#endif
+// the bytes of the images of a group (all the halves of a head)
+constexpr size_t TGBW = (size_t)tc::TGB * H;
 #ifdef MLOPS_FBLA_DEFINE_SHARED
 // The device's dynamic shared memory for the TC kernel (0: DP4A).  The specialization is the compiled code's PTX version
 // (a compute_75 build JIT-compiled on a newer card runs the sm_75 path); sm_75 .. sm_89 with tc::smem_bytes available.
@@ -826,17 +834,18 @@ static int prefill_tc_smem() {
   static thread_local int cache[16];
   static const bool dp4a = getenv("MLOPS_FBLA_DP4A") && getenv("MLOPS_FBLA_DP4A")[0] == '1';
   int dev = 0;
-  // A head of more than one half of 128 channels: the tensor-core kernel's images, slots and registers are those of 128 channels; its prefill runs on the
-  // DP4A kernel on every card (fbla_prefill.cuh, stream_kernel) until the tensor-core one is generalized
-  if (H > 1 || dp4a || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+  // A head of more than one half of 128 channels: the tensor-core kernel of heads of H halves (tensors/prefill_tc.cuh, prefill_tc_wide_item) needs sm_80+ (cp.async
+  // owner warps); it ran under test_fbla on sm_89. MLOPS_FBLA_TC_WIDE=0 turns it off (the DP4A kernel prefills such heads).
+  static const bool wide_off = getenv("MLOPS_FBLA_TC_WIDE") && getenv("MLOPS_FBLA_TC_WIDE")[0] == '0';
+  if ((H > 1 && wide_off) || dp4a || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
   if (!cache[dev]) {
     int major = 0, minor = 0, optin = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaFuncAttributes fa{};
-    const int cc = 10 * major + minor;
-    const bool ok = cc >= 75 && cc <= 89 && cudaFuncGetAttributes(&fa, tc::prefill_tc_kernel<1>) == cudaSuccess && fa.ptxVersion >= 75 &&
+    const int cc = 10 * major + minor, min_ptx = H > 1 ? 80 : 75;
+    const bool ok = cc >= min_ptx && cc <= 89 && cudaFuncGetAttributes(&fa, MLOPS_FBLA_TC_KERNEL(1)) == cudaSuccess && fa.ptxVersion >= min_ptx &&
                     optin >= tc::smem_bytes(fa.ptxVersion);
     cache[dev] = ok ? tc::smem_bytes(fa.ptxVersion) : -1;
   }
@@ -849,7 +858,7 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
   static thread_local bool ready[16];  // above 48 KiB: configure once per device and calling thread
   const int smem = prefill_tc_smem();
   if (!ready[dev]) {
-    const cudaError_t e = cudaFuncSetAttribute(tc::prefill_tc_kernel<GQA>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    const cudaError_t e = cudaFuncSetAttribute(MLOPS_FBLA_TC_KERNEL(GQA), cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     if (e != cudaSuccess) return e;
     ready[dev] = true;
   }
@@ -863,7 +872,8 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
   }
   float2 *part_ml = workspace.get<float2>();
   float *part_o = workspace.get<float>(layout.output_offset);
-  tc::prefill_tc_kernel<GQA><<<dim3(nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
+  // (a head of H halves: H CTAs a q head, one per output half; blockIdx.y = q head H + half)
+  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads * H, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return workspace.finish(status);
   if (nsplit > 1) {
@@ -911,16 +921,16 @@ template <int CB, int FB> cudaError_t launch_prefill_tc(const PrefillArgs &a, in
   }
   StreamWorkspace workspace(stream);
   if (groups) {
-    const cudaError_t e = workspace.allocate((size_t)heads * groups * tc::TGB);
+    const cudaError_t e = workspace.allocate((size_t)heads * groups * TGBW);
     if (e != cudaSuccess) return e;
   }
   uint8_t *tiles = workspace.get<uint8_t>();
   if (groups) {
-    tc::transcode_kernel<CB, FB><<<dim3(groups, heads), tc::XT, 0, stream>>>(a, tiles, (size_t)groups * tc::TGB, tc::TGB, 1, false);
+    tc::transcode_kernel<CB, FB><<<dim3(groups, heads), tc::XT, 0, stream>>>(a, tiles, (size_t)groups * TGBW, TGBW, 1, false);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return workspace.finish(e);
   }
-  const cudaError_t e = launch_tc_attention(a, tiles, (size_t)groups * tc::TGB, tc::TGB, 1, groups, nblk, stream);
+  const cudaError_t e = launch_tc_attention(a, tiles, (size_t)groups * TGBW, TGBW, 1, groups, nblk, stream);
   return workspace.finish(e);
 }
 
@@ -988,6 +998,11 @@ bool finish_item_of(int heads, const PrefillArgs &a, mlops_fbla_items &p) {
 }
 int tc_item_of(const PrefillArgs &a, int nblk, int groups, const uint8_t *tiles, size_t hstep, size_t gstep, mlops_fbla_items &tc,
                mlops_fbla_items &merge) {
+#if MLOPS_FBLA_D > 128
+  (void)a; (void)nblk; (void)groups; (void)tiles; (void)hstep; (void)gstep; (void)tc; (void)merge;
+  return -1;  // (the executor's items of the tensor-core pass are those of 128 channels)
+}
+#else
   const int heads = a.batch * a.q_heads, smem = prefill_tc_smem();
   static thread_local int sms[16];
   int dev = 0;
@@ -1030,6 +1045,7 @@ int tc_item_of(const PrefillArgs &a, int nblk, int groups, const uint8_t *tiles,
   merge.geom[5] = nsplit;
   return ok ? nsplit : -1;
 }
+#endif
 #endif  // MLOPS_FBLA_DEFINE_SHARED
 
 // (host) mlops_fbla_prefill_at / mlops_fbla_append_at as the executor's items, the launches' grids from the chunk's
@@ -1038,7 +1054,8 @@ template <int CB, int FB>
 inline int prefill_at_passes(const PrefillArgs &a, bool append, mlops_fbla_items *p, int max) {
   const int heads = a.batch * a.kv_heads;
   const PrefillGrid grid = PrefillGrid::from_ceiling(a.count);
-  const int n = a.q && prefill_tc_device() ? 5 : a.q ? 3 : 2;
+  const bool tc_items = prefill_tc_device() && H == 1;  // (the items of the tensor-core passes: 128 channels)
+  const int n = a.q && tc_items ? 5 : a.q ? 3 : 2;
   if (max < n) return -1;
   char e[96];
   bool ok = true;
@@ -1046,7 +1063,7 @@ inline int prefill_at_passes(const PrefillArgs &a, bool append, mlops_fbla_items
   ok &= item_of(close_kernel<CB, FB>, MLOPS_FBLA_ITEM_CLOSE, append ? 1 : grid.close_blocks, heads, 1, 128, 2 * G * D, e, a, p[0]);
   int i = 1;
   if (a.q) {
-    if (prefill_tc_device()) {
+    if (tc_items) {
       const size_t hstep = (size_t)a.hs * IMAGE_SLOT, gstep = (size_t)a.gs * IMAGE_SLOT;
       snprintf(e, sizeof e, "mlops_fbla_detail::tc::transcode_item<%d, %d, mlops_fbla::Pos>", CB, FB);
       ok &= item_of(tc::transcode_kernel<CB, FB>, MLOPS_FBLA_ITEM_TRANSCODE, grid.close_blocks, heads, 1, tc::XT,

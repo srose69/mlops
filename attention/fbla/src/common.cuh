@@ -119,7 +119,8 @@ template <int CB, int FB> int qkv_passes(const QkvArgs &, mlops_fbla_items *, in
 #endif  // the prefill's attention runs on tensor cores here (any head ratio), else on DP4A (1, 2, 4)
 // mlops_fbla_cache.tc_images: a slot per unit (head and group, by hs and gs): the image of IMAGE_BYTES
 // (tensors/transcode.cuh TGB), then a uint32 flag (nonzero: the image is the group's records'), 128-byte aligned
-constexpr size_t IMAGE_BYTES = 34048, IMAGE_SLOT = IMAGE_BYTES + 128;
+constexpr size_t IMAGE_ONE = 34048;  // the image of one half of 128 channels; a head of more than one half has its halves' images one after the other
+constexpr size_t IMAGE_BYTES = IMAGE_ONE * (MLOPS_FBLA_D / 128), IMAGE_SLOT = IMAGE_BYTES + 128;
 __host__ __device__ inline uint32_t *image_flag(const mlops_fbla_cache &c, size_t unit) {
   return reinterpret_cast<uint32_t *>(c.tc_images + unit * IMAGE_SLOT + IMAGE_BYTES);
 }

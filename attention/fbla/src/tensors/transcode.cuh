@@ -19,7 +19,7 @@ constexpr int KT = 128 * 128, VT = 128 * 128, VQ = 32 * 128;  // K, V tiles; a V
 // BF16 (base, step) of channels 16 cb + 2 t, + 1, + 8, + 9.
 constexpr int KMB = 16 * 48, VMB = 32 * 16;                    // K, V metadata
 constexpr int O_V = KT, O_KM = KT + VT, O_VM = O_KM + KMB, TGB = O_VM + VMB;
-static_assert(TGB == 34048 && TGB == IMAGE_BYTES && TGB % 128 == 0 && O_KM % 128 == 0 && O_VM % 128 == 0, "the image's sections on 128 bytes");
+static_assert(TGB == 34048 && TGB == IMAGE_ONE && TGB % 128 == 0 && O_KM % 128 == 0 && O_VM % 128 == 0, "the image's sections on 128 bytes");
 constexpr int XT = 256;  // transcoder threads: a warp per sub-block
 
 __host__ __device__ constexpr int k_row(int tau) { return ((tau & 2) << 2) + 2 * (tau >> 2) + (tau & 1); }
@@ -114,15 +114,19 @@ __device__ __forceinline__ void transcode_item(const PrefillArgs &a, uint8_t *ti
   if (g < 1) return;
   const size_t hg = (size_t)bh * a.hs + (size_t)g * a.gs;
   uint8_t *slot = tiles + bh * hstep + (g - toff) * gstep;
-  uint32_t *flag = reinterpret_cast<uint32_t *>(slot + TGB);
+  uint32_t *flag = reinterpret_cast<uint32_t *>(slot + IMAGE_BYTES);
   if (flagged && Pos::ro(flag)) return;  // (CTA-uniform)
-  uint4 *dst = reinterpret_cast<uint4 *>(slot);
-  if (tid < (KMB + VMB) / 16)
-    dst[O_KM / 16 + (tid < KMB / 16 ? 3 * (tid & 15) + (tid >> 4) : tid)] =
-        meta_chunk<Pos>(reinterpret_cast<const uint32_t *>(a.c.meta + hg * 512), tid);
-  decode_sub_block<CB, FB, Pos>(img, a.c.coarse + (hg * SBG + j) * RC, a.c.fine + (hg * SBG + j) * RF, j, lane);
-  __syncthreads();
-  unroll<(KT + VT) / (16 * XT)>([&](auto k) { dst[tid + XT * k] = *reinterpret_cast<const uint4 *>(img + 16 * (tid + XT * k)); });
+  // the images of the halves of the head one after the other (half hh at hh TGB), each through the same shared image
+  for (int hh = 0; hh < H; ++hh) {
+    if (hh) __syncthreads();  // the previous half's image has been copied out
+    uint4 *dst = reinterpret_cast<uint4 *>(slot + (size_t)hh * TGB);
+    if (tid < (KMB + VMB) / 16)
+      dst[O_KM / 16 + (tid < KMB / 16 ? 3 * (tid & 15) + (tid >> 4) : tid)] =
+          meta_chunk<Pos>(reinterpret_cast<const uint32_t *>(a.c.meta + (hg * H + hh) * 512), tid);
+    decode_sub_block<CB, FB, Pos>(img, a.c.coarse + ((hg * SBG + j) * H + hh) * RC, a.c.fine + ((hg * SBG + j) * H + hh) * RF, j, lane);
+    __syncthreads();
+    unroll<(KT + VT) / (16 * XT)>([&](auto k) { dst[tid + XT * k] = *reinterpret_cast<const uint4 *>(img + 16 * (tid + XT * k)); });
+  }
   if (flagged && tid == 0) *flag = 1u;  // (read by later launches only)
 }
 template <int CB, int FB>

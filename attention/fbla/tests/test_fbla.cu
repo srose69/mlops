@@ -179,7 +179,7 @@ struct Case {
   // float64 model of the definition, decode semantics at position P - 1 over its prefix of P tokens, queries qv [B, QH, D]. pc / pe: tokens of a P block (its maximum and
   // weight) in the closed / the BF16 groups: 16 in decode and the DP4A prefill, 128 / 64 in the tensor-core prefill. fpe: the BF16 groups' P = 255 2^(s - mb) rounded to
   // BF16 (the tensor-core prefill), else rint (every block's of decode and DP4A)
-  std::vector<double> reference_at(int P, const float *qv, int pc = S, int pe = S, bool fpe = false) const {
+  std::vector<double> reference_at(int P, const float *qv, int pc = S, int pe = S, bool fpe = false, bool joint = false) const {
     const int groups = (P + G - 1) / G, nb = groups * 8, N = P;
     const size_t pad = (size_t)this->groups * G;
     const float sl = (1.f / sqrtf((float)DT)) * 1.4426950408889634f;  // FP32, as the kernel scales q
@@ -197,16 +197,18 @@ struct Case {
         for (int g = 0; g < groups; ++g) {
           const bool ex = g == 0 || g == groups - 1;
           const int n = std::min(G, N - g * G);
-          // q is quantized per half of the head: its own q-hat, scale, base term and sum; a token's score is the sum over the halves
+          // q is quantized per half of the head (joint: over the whole head, as the tensor-core prefill of the wider heads does): its own q-hat, scale, base term
+          // and sum; a token's score is the sum over the parts
+          const int nq = joint ? 1 : H(), wq = DT / nq;
           std::vector<int8_t> qh(DT, 0);
-          std::vector<double> sq(H(), 0), qbs(H(), 0), qsum(H(), 0);
+          std::vector<double> sq(nq, 0), qbs(nq, 0), qsum(nq, 0);
           if (!ex) {  // z = q step exact; q-hat = rint(z r) of the exact product (z r in double: exact, then one rounding)
             const float *qr = qv + ((size_t)b * QH + hq) * DT;
-            for (int hh = 0; hh < H(); ++hh) {
+            for (int hh = 0; hh < nq; ++hh) {
               float amax = 0;
-              for (int c = hh * D; c < (hh + 1) * D; ++c) amax = std::max(amax, fabsf(qr[c] * b2f(kstep[(h * cgroups + g) * DT + c])));
+              for (int c = hh * wq; c < (hh + 1) * wq; ++c) amax = std::max(amax, fabsf(qr[c] * b2f(kstep[(h * cgroups + g) * DT + c])));
               const float sqf = amax * (sl * (1.f / 127.f)), rq = amax > 0 ? 127.f / amax : 0.f;
-              for (int c = hh * D; c < (hh + 1) * D; ++c) {
+              for (int c = hh * wq; c < (hh + 1) * wq; ++c) {
                 const float z = qr[c] * b2f(kstep[(h * cgroups + g) * DT + c]);
                 qh[c] = (int8_t)nearbyint((double)z * rq);
                 qbs[hh] += (double)qr[c] * b2f(kbase[(h * cgroups + g) * DT + c]);
@@ -224,9 +226,9 @@ struct Case {
               sc[tok] = sf[tok] = s;
             } else {
               double scs = 0, sfs = 0;
-              for (int hh = 0; hh < H(); ++hh) {
+              for (int hh = 0; hh < nq; ++hh) {
                 double ic = 0, iff = 0;
-                for (int c = hh * D; c < (hh + 1) * D; ++c) {
+                for (int c = hh * wq; c < (hh + 1) * wq; ++c) {
                   const int code = kcode[(h * pad + tok) * DT + c];
                   ic += (double)qh[c] * (code >> fb); iff += (double)qh[c] * code;
                 }
@@ -390,20 +392,22 @@ static int run(int cb, int fb, int B, int QH, int KH, int N, float tau, unsigned
 // Prefill: an empty cache of capacity N filled by chunks; every chunk's queries (one per position and q head) against the float64 model at their positions (a sample: the first and
 // last of a chunk, around group boundaries, every 37th), then the records and metadata of every closed group against the host's packing, bit for bit. append_only: chunks are
 // appended with q = null, only the cache is checked. The prefill runs on tensor cores (P blocks of 128 tokens in closed groups, 64 in BF16 ones) on sm_75 .. sm_89 unless MLOPS_FBLA_DP4A=1
-static bool tc_prefill() {
+// dt: the head dimension; the tensor-core prefill of a head of more than 128 channels runs on sm_80 .. sm_89 (MLOPS_FBLA_TC_WIDE=0: not)
+static bool tc_prefill(int dt = 128) {
   int dev = 0, major = 0, minor = 0;
   cudaGetDevice(&dev);
   cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-  const char *e = getenv("MLOPS_FBLA_DP4A");
+  const char *e = getenv("MLOPS_FBLA_DP4A"), *w = getenv("MLOPS_FBLA_TC_WIDE");
   const int cc = 10 * major + minor;
+  if (dt > 128 && !(cc >= 80 && !(w && w[0] == '0'))) return false;
   return cc >= 75 && cc <= 89 && !(e && e[0] == '1');
 }
 
 static thread_local bool g_images = false;  // the cache carries the tensor-core prefill's persistent images (tc_images)
 static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned seed, std::vector<int> chunks,
                        bool append_only = false) {
-  const bool tc = tc_prefill() && DT == 128;  // (the wider heads' prefill runs on DP4A on every card)
+  const bool tc = tc_prefill(DT);
   Case c(cb, fb, B, QH, KH, N, 1e-30f, seed, N);  // prefill refines every block
   const size_t pad = (size_t)c.groups * G, heads = (size_t)B * KH;
   std::mt19937 r(seed + 1000);
@@ -459,7 +463,7 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
         std::vector<float> qv((size_t)B * QH * DT);
         for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
           for (int x = 0; x < DT; ++x) qv[hq * DT + x] = qall[(hq * N + p) * DT + x];
-        const std::vector<double> ref = c.reference_at(p + 1, qv.data(), tc ? G : S, tc ? 64 : S, tc);
+        const std::vector<double> ref = c.reference_at(p + 1, qv.data(), tc ? G : S, tc ? 64 : S, tc, tc && DT > 128);
         for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
           for (int x = 0; x < DT; ++x) {
             const double e = b2f(got[(hq * cnt + t) * DT + x]) - ref[hq * DT + x];
@@ -645,7 +649,7 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
     for (size_t i = 0; i < am.size(); ++i) bytes_differ += am[i] != bm[i];
     for (size_t i = 0; i < ae.size(); ++i) bytes_differ += ae[i] != be[i];
     if (cache[0].im) {  // the images, as the attention reads them
-      const size_t slot = 34048 + 128;
+      const size_t slot = 34048 * H() + 128;
       const std::vector<uint8_t> ai = gather(cache[0].im, heads * cg * slot, slot, heads, cg);
       const std::vector<uint8_t> bi = gather(cache[1].im, heads * cg * slot, slot, heads, cg);
       for (size_t i = 0; i < ai.size(); ++i) bytes_differ += ai[i] != bi[i];
@@ -1340,7 +1344,7 @@ int main() {
       add([=] { return run(cb, fb, 1, 12, 2, 2048, 1e-3f, 117); });    // GQA 6 (3 x 2)
       add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 103); }, true);   // strided
       add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 108, 8192); }, true);
-      for (int images = 0; images < 1; ++images) {  // the prefill (DP4A: no persistent images)
+      for (int images = 0; images < (tc_prefill(d) ? 2 : 1); ++images) {  // the prefill (tensor cores on sm_80+, with and without persistent images)
         const bool im = images;
         add([=] { return run_prefill(cb, fb, 1, 2, 2, 100, 121, {100}); }, false, im);                    // inside the first group
         add([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, 122, {1000}); }, false, im);                  // one chunk, open group of 104

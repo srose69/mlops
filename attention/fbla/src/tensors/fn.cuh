@@ -436,6 +436,176 @@ __device__ __forceinline__ void exact_pv(float (&o)[16][4], const float (&p)[8][
   }
 }
 #endif
+
+#ifdef MLOPS_FBLA_TC80
+// ---- heads of more than one half of 128 channels (H > 1) ------------------------------------------------------------
+// The scores of the halves add before the softmax, so the K of every half is read for a group's QK: the int8 mma accumulate over the halves into the same
+// accumulators (one q-hat scale for the whole head: the maximum of |q step_K| is over all its channels), one P, one weight. PV and the fold are the half's
+// own (the CTA's output half oh): o stays [16][4]. q is not kept in registers (the kernel of 128 channels is at 254 of them): its words are read where
+// the quantization and the BF16 blocks use them, from L1 / L2. qrow[r]: row g + 8 r of the CTA's q at word t; word c (channels 8 c + 2 t, + 1 of the half,
+// c < 16) of half hh at 64 hh + 4 c.
+
+// Pass 1 of half HH, k step KS: max|z| (am) and q . base (qp); km[HH] = KM of the half + 48 t.  As quant_p1, the q words from memory (the address carries the
+// step's dependency zk like the metadata loads: the loads of a step do not start before the previous step's).
+template <int HH, int KS, class Pos, bool Shared>
+__device__ __forceinline__ void quant_p1w(const uint32_t *const (&qrow)[2], const uint8_t *(&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
+  km[HH] += zk;
+  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16),
+              bw = meta128<Pos, Shared>(km[HH] + 192 * KS + 32);
+  const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}, b[4] = {bw.x, bw.y, bw.z, bw.w};
+  unroll<2>([&](auto r) {
+    uint32_t w[4];
+    unroll<4>([&](auto j) { w[j] = Pos::ro(qrow[r] + zk + 64 * HH + 4 * (4 * KS + decltype(j)::value)); });
+    float az[8];
+    unroll<4>([&](auto j) {
+      unroll<2>([&](auto e) {
+        const float qv = q_half(w[j], e, zk);
+        az[2 * j + e] = fabsf(qv * __uint_as_float(st[2 * j + e]));
+        qp[r][e] = fmaf(qv, bf16_half(b[j], e), qp[r][e]);
+      });
+    });
+    am[r] = fmaxf(am[r], fmaxf(fmaxf(fmaxf(az[0], az[1]), fmaxf(az[2], az[3])), fmaxf(fmaxf(az[4], az[5]), fmaxf(az[6], az[7]))));
+  });
+  zk = zero_of(__float_as_uint(am[0]) | __float_as_uint(am[1]) | __float_as_uint(qp[0][0]) | __float_as_uint(qp[0][1]) |
+               __float_as_uint(qp[1][0]) | __float_as_uint(qp[1][1]));
+}
+// Pass 2: the s8 A fragment of half HH, k step KS (z recomputed), qa[2 h + r] = row r's bytes of channels j = 2 h, 2 h + 1
+template <int HH, int KS, class Pos, bool Shared>
+__device__ __forceinline__ void quant_p2w(const uint32_t *const (&qrow)[2], const uint8_t *(&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
+  km[HH] += zk;
+  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16);
+  const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+  uint32_t w[2][4];
+  unroll<2>([&](auto r) { unroll<4>([&](auto j) { w[r][j] = Pos::ro(qrow[r] + zk + 64 * HH + 4 * (4 * KS + decltype(j)::value)); }); });
+  unroll<2>([&](auto h) {
+    unroll<2>([&](auto r) {
+      uint32_t bq[4];
+      unroll<4>([&](auto x) {
+        constexpr int J = 2 * decltype(h)::value + decltype(x)::value / 2, E = decltype(x)::value % 2;
+        const float z = q_half(w[r][J], E, zk) * __uint_as_float(st[2 * J + E]);
+        bq[x] = __float_as_uint(fmaf(z, rq[r], MAGICF));  // low byte = rint(z r)
+      });
+      qa[2 * h + r] = prmt(prmt(bq[0], bq[1], 0x0040u), prmt(bq[2], bq[3], 0x0040u), 0x5410u);
+    });
+  });
+  zk = zero_of(qa[0] | qa[1] | qa[2] | qa[3]);
+}
+// q-hat of the whole head (the first group's): km0[hh] = the half's KM + 48 t
+template <class Pos>
+__device__ __forceinline__ void quantize_w(const uint32_t *const (&qrow)[2], const uint8_t *const (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
+                                           float (&sq)[2], float (&qb)[2]) {
+  const uint8_t *km[H];
+  unroll<H>([&](auto hh) { km[hh] = km0[hh]; });
+  float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
+  int zk = 0;
+  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1w<decltype(hh)::value, decltype(ks)::value, Pos, false>(qrow, km, zk, am, qp); }); });
+  quant_scale(zk, sl, am, qp, rq, sq, qb);
+  unroll<H>([&](auto hh) {
+    unroll<4>([&](auto ks) { quant_p2w<decltype(hh)::value, decltype(ks)::value, Pos, false>(qrow, km, zk, rq, qa[hh][ks]); });
+  });
+}
+
+// qk_half over one half's K: the first half of the head starts the accumulators (INIT), the others accumulate; the maxima (biased integers, monotonic) only
+// of the last half's pass, when the sums are complete. RED: the quad's reduction of mx.
+template <bool INIT, bool LAST, bool RED>
+__device__ __forceinline__ void qk_half_w(uint32_t (&acc)[8][4], const uint32_t (&qa)[4][4], uint32_t kt, uint32_t ko, uint32_t (&mx)[2]) {
+  unroll<2>([&](auto gi) {
+    unroll<4>([&](auto ks) {
+      constexpr int KS = decltype(ks)::value;
+      const uint32_t base = kt + (ko ^ (KS << 5));
+      unroll<2>([&](auto j) {
+        constexpr int NP = 2 * decltype(gi)::value + decltype(j)::value;
+        uint32_t b[4];
+        ldsm_x4<2048 * NP>(b, base);
+        if constexpr (KS == 0 && INIT) {
+          mma_s8u8_c(acc[2 * NP], qa[0], b[0], b[1], MAGIC);
+          mma_s8u8_c(acc[2 * NP + 1], qa[0], b[2], b[3], MAGIC);
+        } else {
+          mma_s8u8(acc[2 * NP], qa[KS], b[0], b[1]);
+          mma_s8u8(acc[2 * NP + 1], qa[KS], b[2], b[3]);
+        }
+      });
+    });
+    if constexpr (LAST) {
+      unroll<4>([&](auto j) {
+        constexpr int N = 4 * decltype(gi)::value + decltype(j)::value;
+        mx[0] = max(mx[0], max(acc[N][0], acc[N][1]));
+        mx[1] = max(mx[1], max(acc[N][2], acc[N][3]));
+      });
+      kt += zero_of(mx[0] | mx[1]);
+    } else {
+      kt += zero_of(acc[4 * decltype(gi)::value + 3][0] | acc[4 * decltype(gi)::value + 3][3]);
+    }
+  });
+  if constexpr (RED)
+    unroll<2>([&](auto r) {
+      mx[r] = max(mx[r], __shfl_xor_sync(FULL, mx[r], 1));
+      mx[r] = max(mx[r], __shfl_xor_sync(FULL, mx[r], 2));
+    });
+}
+// The group's QK over the head: K of half hh at kt + KT hh; token half 0, then 1, each over all the halves
+__device__ __forceinline__ void qk_group_w(uint32_t (&acc)[2][8][4], const uint32_t (&qa)[H][4][4], uint32_t kt, uint32_t ko, uint32_t (&mx)[2]) {
+  mx[0] = mx[1] = 0u;
+  unroll<2>([&](auto half) {
+    unroll<H>([&](auto hh) {
+      constexpr int HF = decltype(half)::value, HH = decltype(hh)::value;
+      qk_half_w<HH == 0, HH == H - 1, HF == 1 && HH == H - 1>(acc[HF], qa[HH], kt + KT * HH + (KT / 2) * HF, ko, mx);
+    });
+  });
+}
+
+// closed_group over the head: kt: the slot's K of every half (half hh at + KT hh), vt: the CTA's half's V (the slot's, after the K), vm = its VM + 16 t,
+// kmn[hh] = the next group's KM of half hh + 48 t (global: a slot has no room for them). qa, sq, qb in this group's, out the next one's.
+template <class Pos>
+__device__ __forceinline__ void closed_group_w(float (&o)[16][4], float (&m)[2], float (&l)[2], const uint32_t *const (&qrow)[2], float sl,
+                                               const uint8_t *const (&kmn)[H], const uint8_t *vm, uint32_t kt, uint32_t vt, uint32_t ko, uint32_t vo,
+                                               const bool (&on)[2], uint32_t (&qa)[H][4][4], float (&sq)[2], float (&qb)[2]) {
+  uint32_t acc[2][8][4], mx[2], pa[4][4], rs[4];
+  float nb[2], res[2], w[2], ws[2];
+  qk_group_w(acc, qa, kt, ko, mx);
+  p_bias(mx, sq, nb, res);
+  p128_weight(mx, sq, qb, res, on, m, l, o, w);
+  p_words128(acc, sq, nb, pa);
+  p_rowsum128(pa, rs);
+  unroll<2>([&](auto r) {
+    ws[r] = w[r] * (__uint_as_float(rs[2 * r]) - MAGICF);
+    l[r] += ws[r];
+  });
+  float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
+  int zk = 0;
+  const uint8_t *km[H];
+  unroll<H>([&](auto hh) { km[hh] = kmn[hh]; });
+  pv_group<Pos, false>(o, pa, w, ws, vt, vo, vm, [&](auto cb) {
+    constexpr int CB = decltype(cb)::value;
+    if constexpr (CB < 4) unroll<H>([&](auto hh) { quant_p1w<decltype(hh)::value, CB, Pos, false>(qrow, km, zk, am, qp); });
+    if constexpr (CB == 4) quant_scale(zk, sl, am, qp, rq, sq, qb);
+    if constexpr (CB >= 5) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, CB - 5, Pos, false>(qrow, km, zk, rq, qa[hh][CB - 5]); });
+    if constexpr (CB == 7) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, 3, Pos, false>(qrow, km, zk, rq, qa[hh][3]); });
+  });
+}
+
+// The BF16 blocks' scores over the head: the halves' K tiles at kx + KT hh (64 tokens x 256 B each), q from memory
+template <class Pos>
+__device__ __forceinline__ void exact_scores_w(float (&s)[8][4], const uint32_t *const (&qrow)[2], uint32_t kx, int lane) {
+  const int rm = lane & 7, mi = lane >> 3;
+  const uint32_t lo = bf_off(8 * (mi >> 1) + rm, mi & 1);
+  unroll<8>([&](auto j) { unroll<4>([&](auto e) { s[j][e] = 0.f; }); });
+  unroll<H>([&](auto hh) {
+    unroll<8>([&](auto kk) {
+      constexpr int HH = decltype(hh)::value, KK = decltype(kk)::value;
+      const uint32_t a[4] = {Pos::ro(qrow[0] + 64 * HH + 8 * KK), Pos::ro(qrow[1] + 64 * HH + 8 * KK), Pos::ro(qrow[0] + 64 * HH + 8 * KK + 4),
+                             Pos::ro(qrow[1] + 64 * HH + 8 * KK + 4)};
+      unroll<4>([&](auto np) {
+        constexpr int NP = decltype(np)::value;
+        uint32_t b[4];
+        ldsm_x4<4096 * NP>(b, kx + KT * HH + (lo ^ (32 * KK)));
+        mma_bf16(s[2 * NP], a, b[0], b[1]);
+        mma_bf16(s[2 * NP + 1], a, b[2], b[3]);
+      });
+    });
+  });
+}
+#endif  // MLOPS_FBLA_TC80
 #endif  // MLOPS_FBLA_TC75
 
 }  // namespace tc

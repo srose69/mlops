@@ -23,7 +23,14 @@ constexpr int SLOT = TGB;
 constexpr int SLOT = KT + VT;  // (sm_75: 64 KiB a block)
 #endif
 // the dynamic shared memory of the specialization compiled for virtual architecture ptx (x 10)
+#if MLOPS_FBLA_D > 128
+// A head of more than one half: a slot is the K of every half and the CTA's half's V (KM and VM are read from the image in global memory: the two slots
+// then fit the 99 KB of sm_86 / sm_89 for two halves). sm_80+ only (the owner warps' cp.async).
+constexpr int SLOTW = H * KT + VT;
+__host__ __device__ constexpr int smem_bytes(int ptx) { return ptx >= 80 ? 2 * SLOTW : 0; }
+#else
 __host__ __device__ constexpr int smem_bytes(int ptx) { return 2 * (ptx >= 80 ? TGB : KT + VT); }
+#endif
 // sm_80+: slot = image (K, V, own VM, next group's KM). Owner warp j & 7 copies group j (cp.async) a group ahead, waits right before it and arrives on the slot's 7 pairwise
 // READY barriers (ready_id); after group j the slot's EMPTY barrier: the owner of j + 2 and of j sync (the latter is about to take over the id the new owner leaves), the others
 // arrive. sm_75: no cp.async, a CTA barrier a group, every thread refills; KM / VM from global, prefetched into L1.
@@ -215,6 +222,167 @@ __global__ void __launch_bounds__(THREADS, 1) prefill_tc_kernel(const PrefillArg
 #endif
 }
 
+#if MLOPS_FBLA_D > 128
+#ifdef MLOPS_FBLA_TC80
+// One warp copies the group image's K of every half and the V of the CTA's half oh (imgs: the first half's image of the group) into the slot, one commit
+__device__ __forceinline__ void copy_group_w(uint32_t slot, const uint8_t *img, int oh, int lane) {
+  const uint32_t d = slot + 16 * lane;
+  unroll<H>([&](auto hh) {
+    const uint8_t *s = img + (size_t)decltype(hh)::value * TGB + 16 * lane;
+    unroll<KT / 512>([&](auto k) { cp_async16<KT * decltype(hh)::value + 512 * decltype(k)::value, 512 * decltype(k)::value>(d, s); });
+  });
+  const uint8_t *sv = img + (size_t)oh * TGB + O_V + 16 * lane;
+  unroll<VT / 512>([&](auto k) { cp_async16<H * KT + 512 * decltype(k)::value, 512 * decltype(k)::value>(d, sv); });
+  cp_async_commit();
+}
+#endif
+
+// The attention of a head of H halves (see fn.cuh, "heads of more than one half"): the item of prefill_tc_item with q in memory, the K of every half in a
+// slot, one output half oh = blockIdx.y % H a CTA (blockIdx.y = q head H + oh: the CTAs of a q head's halves run side by side and share the images in L2).
+// tiles: group g of KV head bh at tiles + bh hstep + (g - toff) gstep, the halves' images one after the other (TGB each).
+template <int GQA, class Pos = Grid>
+__device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff,
+                                                     float2 *part_ml, float *part_o, uint8_t *smem) {
+#ifdef MLOPS_FBLA_TC80
+  const int tid = Pos::tid(), lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t = lane & 3;
+  const int by = Pos::y(), bq = by / H, oh = by - bq * H, nheads = Pos::ny() / H;
+  const int bb = bq / a.q_heads, hq = bq - bb * a.q_heads;
+  const int bh = bb * a.kv_heads + (GQA ? hq / GQA : hq / a.qg);
+  const int n0 = n0_of<Pos>(a), n1 = n0 + count_of<Pos>(a), gb = n0 / G + Pos::x();  // the CTA's own group
+  if (gb * G >= n1) return;  // (CTA-uniform)
+  const float sl = a.scale_log2;
+  const uint32_t s0 = smem_u32(smem);
+
+  bool valid[2];
+  int pos[2];
+  unroll<2>([&](auto r) {
+    pos[r] = gb * G + 16 * warp + g8 + 8 * r;
+    valid[r] = pos[r] >= n0 && pos[r] < n1;
+  });
+  const uint32_t *qrow[2];  // row g + 8 r of q at word t: the words of every use are read from here
+  {
+    const uint16_t *qh = a.q + (size_t)bq * a.count * DT;
+    unroll<2>([&](auto r) { qrow[r] = reinterpret_cast<const uint32_t *>(qh + (size_t)min(max(pos[r] - n0, 0), a.count - 1) * DT) + t; });
+  }
+  float o[16][4], m[2] = {static_cast<float>(-INFINITY), static_cast<float>(-INFINITY)}, l[2] = {0.f, 0.f};
+  unroll<16>([&](auto n) { unroll<4>([&](auto e) { o[n][e] = 0.f; }); });
+
+  // ---- BF16 blocks (split piece 0): the sink's two (gb > 0), the own group's first and, if a row reaches it, second
+  const int z = Pos::z(), nsplit = Pos::nz();
+  if (z == 0) {
+    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
+    const uint16_t *sink_k = a.c.exact_sink_k + eh, *sink_v = a.c.exact_sink_v + eh;
+    const uint16_t *open_k = a.c.exact_open_k + eh, *open_v = a.c.exact_open_v + eh;
+    const uint16_t *in_k = a.k + ih, *in_v = a.v + ih;
+    const int nsink = gb > 0 ? 2 : 0, nb_all = nsink + 1 + (min(n1 - 1, gb * G + G - 1) >= gb * G + 64);
+    auto t0_of = [&](int nb) { return nb < nsink ? 64 * nb : gb * G + 64 * (nb - nsink); };
+    auto load = [&](int nb) {  // block nb into slot nb & 1: the K of each half, then the V of half oh; 4 chunks a thread and tile
+      const int t0 = t0_of(nb), c = tid & 15;
+      const uint32_t sb = s0 + SLOTW * (nb & 1);
+      unroll<4 * (H + 1)>([&](auto k) {
+        constexpr int X = decltype(k)::value >> 2;  // the tile: X < H the K of half X, X == H the V
+        const int tk = (tid >> 4) + 16 * (decltype(k)::value & 3), pt = min(t0 + tk, n1 - 1);
+        const uint16_t *src = token_row(X == H ? sink_v : sink_k, X == H ? open_v : open_k, X == H ? in_v : in_k, n0, pt) + 8 * c + 128 * (X == H ? oh : X);
+        cp_async16(sb + X * KT + bf_off(tk, c), src);
+      });
+      cp_async_commit();
+    };
+    load(0);
+    for (int nb = 0; nb < nb_all; ++nb) {
+      if (nb + 1 < nb_all) load(nb + 1);
+      if (nb + 1 < nb_all) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      __syncthreads();
+      const int t0 = t0_of(nb);
+      int tlim[2];
+      unroll<2>([&](auto r) { tlim[r] = (valid[r] ? (nb < nsink ? INT_MAX / 2 : pos[r]) : -1) - t0; });
+      if (__any_sync(FULL, tlim[0] >= 0 || tlim[1] >= 0)) {
+        float s[8][4], mb[2], sp[2], w[2];
+        exact_scores_w<Pos>(s, qrow, s0 + SLOTW * (nb & 1), lane);
+        exact_p(s, sl, tlim, t, mb, sp);
+        exact_weight(mb, sp, m, l, o, w);
+        exact_pv(o, s, s0 + SLOTW * (nb & 1) + H * KT, w, lane);
+      }
+      __syncthreads();
+    }
+  }
+
+  // ---- closed groups 1 .. gb - 1, ascending; piece z: groups 1 + i0 .. i0 + ng ---------------------------------------
+  const int nall = max(0, gb - 1), i0 = (int)((long long)nall * z / nsplit), ng = (int)((long long)nall * (z + 1) / nsplit) - i0;
+  if (ng) {
+    const uint8_t *img0 = tiles + bh * hstep + (1 + i0 - toff) * gstep;
+    const uint32_t ko = k_lane_off(lane), vo = v_lane_off(lane);
+    const bool on[2] = {valid[0], valid[1]};
+    if (warp < min(ng, 2)) copy_group_w(s0 + SLOTW * warp, img0 + warp * gstep, oh, lane);
+    auto meta_pf = [&](int jk, int jv) {  // KM of every half of group jk, VM of the CTA's half of jv into L1 (6 lines a half + 4)
+      if (jk < ng && lane < 6 * H) prefetch_l1(img0 + jk * gstep + (lane / 6) * TGB + O_KM + 128 * (lane % 6));
+      else if (jv < ng && lane >= 6 * H && lane < 6 * H + 4) prefetch_l1(img0 + jv * gstep + (size_t)oh * TGB + O_VM + 128 * (lane - 6 * H));
+    };
+    meta_pf(1, 0);
+    uint32_t qa[H][4][4];
+    float sq[2], qb[2];
+    {
+      const uint8_t *km0[H];
+      unroll<H>([&](auto hh) { km0[hh] = img0 + (size_t)decltype(hh)::value * TGB + O_KM + 48 * t; });
+      quantize_w<Pos>(qrow, km0, sl, qa, sq, qb);
+    }
+    for (int j = 0; j < ng; ++j) {
+      const uint8_t *im = img0 + j * gstep;
+      const uint32_t kt = s0 + SLOTW * (j & 1);
+      if (warp == (j & 7)) {
+        cp_async_wait<0>();
+        warp_sync();
+        unroll<7>([&](auto i) { bar_arrive<64>(7u * (j & 1) + decltype(i)::value); });
+      } else {
+        bar_sync<64>(ready_id(warp, j));
+      }
+      const uint8_t *nx = j + 1 < ng ? im + gstep : im;  // (the last group's next q-hat is not used)
+      const uint8_t *kmn[H];
+      unroll<H>([&](auto hh) { kmn[hh] = nx + (size_t)decltype(hh)::value * TGB + O_KM + 48 * t; });
+      const uint8_t *vmj = im + (size_t)oh * TGB + O_VM + 16 * t;
+      meta_pf(j + 2, j + 1);
+      closed_group_w<Pos>(o, m, l, qrow, sl, kmn, vmj, kt, kt + H * KT, ko, vo, on, qa, sq, qb);
+      if (j + 2 < ng) {
+        const uint32_t e = BAR_EMPTY + (j & 1);
+        if (warp == ((j + 2) & 7)) {
+          bar_sync<THREADS>(e);
+          copy_group_w(kt, im + 2 * gstep, oh, lane);
+        } else if (warp == (j & 7)) {
+          bar_sync<THREADS>(e);
+        } else {
+          bar_arrive<THREADS>(e);
+        }
+      }
+    }
+  }
+
+  // ---- out: o / l in BF16 of the CTA's half (lane t: channels 128 oh + 8 n + 2 t, + 1), or the piece's (m, l), o / l in FP32 -------------------
+  unroll<2>([&](auto r) {
+    if (!valid[r]) return;
+    const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
+    const int i = pos[r] - n0;
+    if (nsplit == 1) {
+      uint32_t *dst = reinterpret_cast<uint32_t *>(a.out + (size_t)bq * a.out_hs + (size_t)i * a.out_ts + (size_t)oh * D) + t;
+      unroll<16>([&](auto n) { dst[4 * n] = to_bf16(o[n][2 * r] * inv) | (uint32_t)to_bf16(o[n][2 * r + 1] * inv) << 16; });
+    } else {
+      const size_t pr = ((size_t)z * nheads + bq) * a.count + i;  // [piece][q head][position]
+      if (t == 0 && oh == 0) part_ml[pr] = make_float2(m[r], l[r]);  // (the same in every half's CTA)
+      float2 *dst = reinterpret_cast<float2 *>(part_o + pr * DT + (size_t)oh * D) + t;
+      unroll<16>([&](auto n) { dst[4 * n] = make_float2(o[n][2 * r] * inv, o[n][2 * r + 1] * inv); });
+    }
+  });
+#endif  // MLOPS_FBLA_TC80
+}
+template <int GQA>
+__global__ void __launch_bounds__(THREADS, 1) prefill_tc_wide_kernel(const PrefillArgs a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff,
+                                                                     float2 *part_ml, float *part_o) {
+#ifdef MLOPS_FBLA_TC80
+  extern __shared__ __align__(128) uint8_t smem[];
+  prefill_tc_wide_item<GQA, Grid>(a, tiles, hstep, gstep, toff, part_ml, part_o, smem);
+#endif
+}
+#endif  // MLOPS_FBLA_D > 128
+
 // Split pieces merged: o = sum_s w_s o_s / sum_s w_s, w_s = l_s 2^(m_s - M); 8 channels a thread, nsplit <= 8
 template <class Pos = Grid>
 __device__ __forceinline__ void merge_item(const PrefillArgs &a, const float2 *part_ml, const float *part_o, int nsplit) {
@@ -226,21 +394,25 @@ __device__ __forceinline__ void merge_item(const PrefillArgs &a, const float2 *p
   unroll<MAXS>([&](auto s) { ml[s] = s < nsplit ? InputLoad<Pos>::get(part_ml + r0 + s * hs) : make_float2(-INFINITY, 0.f); });
   float M = ml[0].x;
   unroll<MAXS - 1>([&](auto s) { M = fmaxf(M, ml[s + 1].x); });
-  float acc[8] = {}, L = 0.f;
+  float acc[H][8] = {}, L = 0.f;  // (the thread's 8 channels of each half of the head)
   unroll<MAXS>([&](auto s) {
     const float w = ml[s].y > 0.f ? ml[s].y * ex2(ml[s].x - M) : 0.f;
     if (w > 0.f) {
-      const float4 *p = reinterpret_cast<const float4 *>(part_o + (r0 + s * hs) * D) + 2 * c;
-      const float4 x0 = InputLoad<Pos>::get(p), x1 = InputLoad<Pos>::get(p + 1);
-      const float x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-      unroll<8>([&](auto k) { acc[k] = fmaf(w, x[k], acc[k]); });
+      unroll<H>([&](auto hh) {
+        const float4 *p = reinterpret_cast<const float4 *>(part_o + (r0 + s * hs) * DT + D * decltype(hh)::value) + 2 * c;
+        const float4 x0 = InputLoad<Pos>::get(p), x1 = InputLoad<Pos>::get(p + 1);
+        const float x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        unroll<8>([&](auto k) { acc[hh][k] = fmaf(w, x[k], acc[hh][k]); });
+      });
     }
     L += w;
   });
   const float inv = L > 0.f ? 1.f / L : 0.f;
-  uint32_t ow[4];
-  unroll<4>([&](auto k) { ow[k] = to_bf16(acc[2 * k] * inv) | (uint32_t)to_bf16(acc[2 * k + 1] * inv) << 16; });
-  reinterpret_cast<uint4 *>(a.out + o0)[c] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+  unroll<H>([&](auto hh) {
+    uint32_t ow[4];
+    unroll<4>([&](auto k) { ow[k] = to_bf16(acc[hh][2 * k] * inv) | (uint32_t)to_bf16(acc[hh][2 * k + 1] * inv) << 16; });
+    reinterpret_cast<uint4 *>(a.out + o0)[16 * decltype(hh)::value + c] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+  });
 }
 template <int = 0>
 __global__ void __launch_bounds__(256) merge_kernel(const PrefillArgs a, const float2 *part_ml, const float *part_o, int nsplit) {
