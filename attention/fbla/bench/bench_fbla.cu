@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define CUDA_OK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
@@ -19,6 +20,11 @@ template <class T> static T *upload(const std::vector<T> &h) {
   T *p; CUDA_OK(cudaMalloc(&p, h.size() * sizeof(T)));
   CUDA_OK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); return p;
 }
+// The head dimension of the caller's rows (MLOPS_BENCH_HD, a list; 128 when unset) and the build's dimension that holds it: the cache has DB() channels,
+// DB() / 128 halves, a head of fewer channels is padded with zeros
+static int HD = 128;
+static int DB() { return (HD + 127) / 128 * 128; }
+static std::string dtag() { return HD == 128 ? "" : "D=" + std::to_string(HD) + " "; }  // (in the filter names of the other head dimensions)
 static uint16_t bf16(float x) { uint32_t u; memcpy(&u, &x, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
 // Repeat counts sized so every row times about the same total work: a single count cannot cover both the shortest (one head, 16K) and the longest (eight heads,
@@ -64,16 +70,17 @@ struct Cache {
   uint16_t *meta{}, *ex{}, *ex2{};
   Cache(int cb_, int fb_, int cap_, int KH) : cb(cb_), fb(fb_), cap(cap_) {
     const size_t sub = (size_t)KH * (cap / 16), groups = (size_t)KH * (cap / 128);
-    CUDA_OK(cudaMalloc(&coarse, sub * 2 * cb * 256)); fill_bytes<<<1024, 256>>>(coarse, sub * 2 * cb * 256, 7u + cb);
-    CUDA_OK(cudaMalloc(&fine, sub * 2 * fb * 256)); fill_bytes<<<1024, 256>>>(fine, sub * 2 * fb * 256, 9u + fb);
-    // per group: K base, K step, V base, V step of every lane's four channels
-    CUDA_OK(cudaMalloc(&meta, groups * 1024));
-    fill_meta<<<512, 256>>>(meta, groups * 512);
-    CUDA_OK(cudaMalloc(&ex, (size_t)KH * 128 * 128 * 2)); fill_bf16<<<64, 256>>>(ex, (size_t)KH * 128 * 128, 11, -.5f, 1.f);
+    const size_t hh = DB() / 128, win = (size_t)KH * 128 * DB();  // halves of a head; the sink's / open group's elements of K (or V)
+    CUDA_OK(cudaMalloc(&coarse, sub * 2 * cb * 256 * hh)); fill_bytes<<<1024, 256>>>(coarse, sub * 2 * cb * 256 * hh, 7u + cb);
+    CUDA_OK(cudaMalloc(&fine, sub * 2 * fb * 256 * hh)); fill_bytes<<<1024, 256>>>(fine, sub * 2 * fb * 256 * hh, 9u + fb);
+    // per group: K base, K step, V base, V step of every lane's four channels (each half)
+    CUDA_OK(cudaMalloc(&meta, groups * 1024 * hh));
+    fill_meta<<<512, 256>>>(meta, groups * 512 * hh);
+    CUDA_OK(cudaMalloc(&ex, win * 2)); fill_bf16<<<64, 256>>>(ex, win, 11, -.5f, 1.f);
     // prefill writes the sink and the open group: K / V of both, apart from the decode rows' shared `ex`
-    CUDA_OK(cudaMalloc(&ex2, (size_t)KH * 128 * 128 * 2 * 2)); fill_bf16<<<64, 256>>>(ex2, (size_t)KH * 128 * 128 * 2, 12, -.5f, 1.f);
-    CUDA_OK(cudaFree(ex)); CUDA_OK(cudaMalloc(&ex, (size_t)KH * 128 * 128 * 2 * 2));
-    fill_bf16<<<64, 256>>>(ex, (size_t)KH * 128 * 128 * 2, 11, -.5f, 1.f);
+    CUDA_OK(cudaMalloc(&ex2, win * 2 * 2)); fill_bf16<<<64, 256>>>(ex2, win * 2, 12, -.5f, 1.f);
+    CUDA_OK(cudaFree(ex)); CUDA_OK(cudaMalloc(&ex, win * 2 * 2));
+    fill_bf16<<<64, 256>>>(ex, win * 2, 11, -.5f, 1.f);
     CUDA_OK(cudaDeviceSynchronize());
   }
   ~Cache() { for (void *p : {(void *)coarse, (void *)fine, (void *)meta, (void *)ex, (void *)ex2}) cudaFree(p); }
@@ -81,7 +88,8 @@ struct Cache {
 
 static void run_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int gqa, int tokens, void *scratch,
                      size_t scratch_bytes) {
-  constexpr int B = 1, D = 128, G = 128, S = 16;
+  constexpr int B = 1, G = 128, S = 16;
+  const int D = HD, DC = DB(), HH = DB() / 128;  // D: the rows' channels, DC: the cache's
   const int QH = gqa * KH;
   const int cb = cc.cb, fb = cc.fb, groups = (tokens + G - 1) / G, nb = groups * 8;
   const size_t heads = (size_t)B * KH;
@@ -91,6 +99,7 @@ static void run_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int
   uint16_t *dq = upload(q), *dout;
   CUDA_OK(cudaMalloc(&dout, q.size() * 2));
   mlops_fbla_config cfg{B, QH, KH, tokens, 0.f, 1e30f, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, cc.cap};
+  cfg.head_dim = HD;
   const size_t sz = mlops_fbla_decode_scratch_bytes(&cfg);
   if (sz > scratch_bytes) { fprintf(stderr, "scratch too small\n"); exit(1); }
   mlops_fbla_cache cache{cc.coarse, cc.fine, cc.meta, cc.ex, cc.ex, cc.ex, cc.ex};
@@ -107,11 +116,18 @@ static void run_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int
   CUDA_OK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
   const int max_ctas = std::max(1, (8 * sms + KH - 1) / KH);
   const size_t off_part = up256((size_t)QH * nb * sizeof(float));
-  const size_t off_dpart = off_part + up256((size_t)QH * max_ctas * (D + 2) * sizeof(float));
-  const size_t off_row_lse = off_dpart + up256((size_t)QH * max_ctas * (D + 1) * sizeof(float));
-  std::vector<float> row_lse(QH);
-  CUDA_OK(cudaMemcpy(row_lse.data(), (char *)scratch + off_row_lse, row_lse.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  const size_t off_dpart = off_part + up256((size_t)QH * max_ctas * (DC + 2) * sizeof(float));
+  const size_t off_row_lse = off_dpart + up256((size_t)QH * max_ctas * (DC + 1) * sizeof(float));
   const int first = 8, last = (groups - 1) * 8, per = std::max(0, last - first);  // closed groups' sub-blocks
+  std::vector<float> row_lse(QH);
+  if (HH == 1) CUDA_OK(cudaMemcpy(row_lse.data(), (char *)scratch + off_row_lse, row_lse.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  else  // (the wide heads' scratch layout is the library's: the row's mass is taken over the closed sub-blocks, the sink and the open group aside)
+    for (int r = 0; r < QH; ++r) {
+      double m = -1e300, t = 0;
+      for (int j = first; j < last; ++j) m = std::max(m, (double)lse[(size_t)r * nb + j]);
+      for (int j = first; j < last; ++j) t += exp2(lse[(size_t)r * nb + j] - m);
+      row_lse[r] = (float)(m + log2(std::max(t, 1e-300)));
+    }
   std::vector<float> w;
   w.reserve((size_t)B * QH * per);
   for (int r = 0; r < B * QH; ++r) {
@@ -136,8 +152,8 @@ static void run_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int
   // bytes read per call: the coarse planes of every closed group, the metadata (4 x 256 bytes per group), the BF16 sink and open groups, and for every
   // refined sub-block both planes of K and V once more; "BF16 equiv." is the K + V of a BF16 cache of that context
   const double closed_tokens = std::max(0, groups - 2) * (double)G, exact_tokens = tokens - closed_tokens;
-  const double bytes = heads * (closed_tokens * D * cb / 8.0 * 2 + std::max(0, groups - 2) * 4.0 * 256 +
-                                exact_tokens * D * 2 * 2 + share * closed_tokens / S * (cb + fb) * 256 * 2);
+  const double bytes = heads * (closed_tokens * DC * cb / 8.0 * 2 + std::max(0, groups - 2) * 4.0 * 256 * HH +
+                                exact_tokens * DC * 2 * 2 + share * closed_tokens / S * (cb + fb) * 256 * 2 * HH);
   const double bf16_bytes = heads * (double)tokens * D * 2 * 2;
   const BenchRow row = bench.run(call, default_reps(cb, KH, gqa, tokens));
   char fmt[8]; snprintf(fmt, sizeof fmt, "%d+%d", cb, fb);
@@ -153,7 +169,7 @@ static void run_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int
 // appended and attended.  Work = attended (query row, key) pairs: q_heads x sum over the chunk of (position + 1);
 // "equiv. TFLOPS" counts the 4 D floating-point operations a BF16 attention spends per pair (Q K^T and P V).
 static void run_prefill_case(Bench &bench, const Cache &cc, int KH, int gqa, int ctx, int chunk) {
-  const int QH = gqa * KH, D = 128;
+  const int QH = gqa * KH, D = HD;
   const mlops_fbla_format fmt = cc.cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2;
   uint16_t *q, *k, *v, *out;
   CUDA_OK(cudaMalloc(&q, (size_t)QH * chunk * D * 2)); CUDA_OK(cudaMalloc(&out, (size_t)QH * chunk * D * 2));
@@ -162,7 +178,9 @@ static void run_prefill_case(Bench &bench, const Cache &cc, int KH, int gqa, int
   fill_bf16<<<256, 256>>>(k, (size_t)KH * chunk * D, 22, -2.f, 4.f);
   fill_bf16<<<256, 256>>>(v, (size_t)KH * chunk * D, 23, -1.f, 2.f);
   mlops_fbla_config cfg{1, QH, KH, ctx, 0.f, 0.f, fmt, cc.cap};
-  mlops_fbla_cache cache{cc.coarse, cc.fine, cc.meta, cc.ex, cc.ex + KH * 128 * 128, cc.ex2, cc.ex2 + KH * 128 * 128, nullptr};
+  cfg.head_dim = HD;
+  const size_t win = (size_t)KH * 128 * DB();
+  mlops_fbla_cache cache{cc.coarse, cc.fine, cc.meta, cc.ex, cc.ex + win, cc.ex2, cc.ex2 + win, nullptr};
   const size_t img_bytes = mlops_fbla_images_bytes(&cfg);  // the tensor-core prefill's persistent images (0: DP4A)
   if (img_bytes) { CUDA_OK(cudaMalloc(&cache.tc_images, img_bytes)); CUDA_OK(cudaMemset(cache.tc_images, 0, img_bytes)); }
   auto call = [&] {
@@ -185,7 +203,7 @@ static void run_prefill_case(Bench &bench, const Cache &cc, int KH, int gqa, int
 // A prefill program's chunk of `chunk` tokens at the device length: the attention inputs (qkv rows -> per-head q, k, v; norm and
 // RoPE) and the attention with its output as head-major rows or as token-major rows for the next projection.
 static void run_chunk_case(Bench &bench, double peak_gbs, const Cache &cc, int KH, int gqa, int ctx, int chunk) {
-  const int QH = gqa * KH, D = 128;
+  const int QH = gqa * KH, D = HD;
   const mlops_fbla_format fmt = cc.cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2;
   const size_t row = (size_t)KH * (gqa + 2) * D;
   uint16_t *proj, *q, *k, *v, *out, *qn, *kn;
@@ -194,21 +212,24 @@ static void run_chunk_case(Bench &bench, double peak_gbs, const Cache &cc, int K
   CUDA_OK(cudaMalloc(&proj, row * chunk * 2)); CUDA_OK(cudaMalloc(&q, (size_t)QH * chunk * D * 2));
   CUDA_OK(cudaMalloc(&out, (size_t)QH * chunk * D * 2));
   CUDA_OK(cudaMalloc(&k, (size_t)KH * chunk * D * 2)); CUDA_OK(cudaMalloc(&v, (size_t)KH * chunk * D * 2));
-  CUDA_OK(cudaMalloc(&qn, D * 2)); CUDA_OK(cudaMalloc(&kn, D * 2)); CUDA_OK(cudaMalloc(&freq, 64 * 4 * 4));
+  CUDA_OK(cudaMalloc(&qn, D * 2)); CUDA_OK(cudaMalloc(&kn, D * 2)); CUDA_OK(cudaMalloc(&freq, 128 * 4 * 4));
   CUDA_OK(cudaMalloc(&len, 4)); CUDA_OK(cudaMalloc(&cnt, 4));
   fill_bf16<<<256, 256>>>(proj, row * chunk, 31, -2.f, 4.f);
   fill_bf16<<<256, 256>>>(q, (size_t)QH * chunk * D, 21, -2.f, 4.f);
   fill_bf16<<<256, 256>>>(k, (size_t)KH * chunk * D, 22, -2.f, 4.f);
   fill_bf16<<<256, 256>>>(v, (size_t)KH * chunk * D, 23, -1.f, 2.f);
   fill_bf16<<<1, D>>>(qn, D, 24, 0.f, 1.f); fill_bf16<<<1, D>>>(kn, D, 25, 0.f, 1.f);
-  std::vector<float> f(64 * 4, 1e-3f);
+  std::vector<float> f(128 * 4, 1e-3f);
   CUDA_OK(cudaMemcpy(freq, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
   const int zero = 0;
   CUDA_OK(cudaMemcpy(len, &zero, 4, cudaMemcpyHostToDevice)); CUDA_OK(cudaMemcpy(cnt, &chunk, 4, cudaMemcpyHostToDevice));
-  mlops_fbla_config head_major{1, QH, KH, ctx, 0.f, 0.f, fmt, cc.cap}, token_major = head_major;
+  mlops_fbla_config head_major{1, QH, KH, ctx, 0.f, 0.f, fmt, cc.cap}, token_major;
+  head_major.head_dim = HD;
+  token_major = head_major;
   token_major.out_head_stride = D;
   token_major.out_token_stride = (int64_t)QH * D;
-  mlops_fbla_cache cache{cc.coarse, cc.fine, cc.meta, cc.ex, cc.ex + KH * 128 * 128, cc.ex2, cc.ex2 + KH * 128 * 128, nullptr};
+  const size_t win = (size_t)KH * 128 * DB();
+  mlops_fbla_cache cache{cc.coarse, cc.fine, cc.meta, cc.ex, cc.ex + win, cc.ex2, cc.ex2 + win, nullptr};
   const size_t img_bytes = mlops_fbla_images_bytes(&head_major);
   if (img_bytes) { CUDA_OK(cudaMalloc(&cache.tc_images, img_bytes)); CUDA_OK(cudaMemset(cache.tc_images, 0, img_bytes)); }
   const mlops_fbla_token tok{proj, proj + gqa * D, proj + (gqa + 1) * D, (int64_t)row, (int64_t)(gqa + 2) * D, (int64_t)(gqa + 2) * D,
@@ -275,18 +296,26 @@ int main() {
          "------", "---", "---", "---------", "----------", "--------------", "----------", "----------",
          "------------", "---------", "--------");
   fflush(stdout);
+  // MLOPS_BENCH_HD=128,256,...: the head dimensions to measure (unset: 128, the output as ever); the other dimensions' sections say which
+  std::vector<int> dims;
+  if (const char *e = getenv("MLOPS_BENCH_HD")) for (const char *c = e; *c;) { dims.push_back(atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
+  if (dims.empty()) dims.push_back(128);
+  for (const int hd : dims) {
+  HD = hd;
+  if (getenv("MLOPS_BENCH_HD")) { printf("\n==== head dimension %d (cache of %d channels) ====\n", HD, DB()); fflush(stdout); }
   const int heads[][2] = {{1, 2}, {1, 4}, {8, 2}, {16, 2}};  // (KV heads, q heads per KV head)
   for (const auto &hg : heads)
     for (int fmt = 0; fmt < 2; ++fmt) {
       const int KH = hg[0], gqa = hg[1], cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
       const std::vector<int> sizes = short_decode ? std::vector<int>{16, 128, 300, 1024}
                                                  : std::vector<int>{16384, 65536, 131072, 262144, 524288, 1048576};
-      auto name = [&](char *s, size_t n, int t) { snprintf(s, n, "FBLA %d+%d KV=%d GQA=%d N=%d", cb, fb, KH, gqa, t); };
+      auto name = [&](char *s, size_t n, int t) { snprintf(s, n, "FBLA %s%d+%d KV=%d GQA=%d N=%d", dtag().c_str(), cb, fb, KH, gqa, t); };
       bool any = false;
       for (int n : sizes) { char s[64]; name(s, sizeof s, n); any |= bench_want(s); }
       if (!any) continue;
       Cache cc(cb, fb, cap, KH);
       mlops_fbla_config big{1, gqa * KH, KH, cap, 0.f, 0.f, fmt ? MLOPS_FBLA_4P2 : MLOPS_FBLA_3P3, cap};
+      big.head_dim = HD;
       const size_t sz = mlops_fbla_decode_scratch_bytes(&big);
       void *scratch; CUDA_OK(cudaMalloc(&scratch, sz)); CUDA_OK(cudaMemset(scratch, 0, sz));
       for (int n : sizes) {
@@ -296,7 +325,7 @@ int main() {
       cudaFree(scratch);
     }
 
-  if (short_decode) return 0;
+  if (short_decode) continue;
 
   // ---- prefill -----------------------------------------------------------------------------------------
   const int pcases[][2] = {{0, 2048}, {16384, 2048}, {65536, 512}, {65536, 2048}, {65536, 8192}, {262144, 2048}};
@@ -304,7 +333,7 @@ int main() {
   for (int fmt = 0; fmt < 2; ++fmt) {
     const int KH = 8, gqa = 2, cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
     auto name = [&](char *s, size_t n, int ctx, int chunk) {
-      snprintf(s, n, "PREFILL %d+%d KV=%d GQA=%d ctx=%d chunk=%d", cb, fb, KH, gqa, ctx, chunk);
+      snprintf(s, n, "PREFILL %s%d+%d KV=%d GQA=%d ctx=%d chunk=%d", dtag().c_str(), cb, fb, KH, gqa, ctx, chunk);
     };
     bool any = false;
     for (const auto &pc : pcases) { char s[96]; name(s, sizeof s, pc[0], pc[1]); any |= bench_want(s); }
@@ -328,7 +357,7 @@ int main() {
   for (int fmt = 0; fmt < 2; ++fmt) {
     const int KH = 8, gqa = 4, cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;  // Qwen3-8B heads
     auto name = [&](char *s, size_t n, int ctx, int chunk) {
-      snprintf(s, n, "CHUNK %d+%d KV=%d GQA=%d ctx=%d chunk=%d", cb, fb, KH, gqa, ctx, chunk);
+      snprintf(s, n, "CHUNK %s%d+%d KV=%d GQA=%d ctx=%d chunk=%d", dtag().c_str(), cb, fb, KH, gqa, ctx, chunk);
     };
     bool any = false;
     for (const auto &cs : ccases) { char s[96]; name(s, sizeof s, cs[0], cs[1]); any |= bench_want(s); }
@@ -345,6 +374,7 @@ int main() {
       char s[96]; name(s, sizeof s, cs[0], cs[1]);
       if (bench_want(s)) run_chunk_case(bench, peak, cc, KH, gqa, cs[0], cs[1]);
     }
+  }
   }
   return 0;
 }
