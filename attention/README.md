@@ -183,15 +183,6 @@ library has the dimensions of `DIMS` (default `128`; `make lib DIMS="128 256"`),
 tells which. A smaller head is padded with zero channels by the caller (the cache grows with the padding; 64 and 80 to
 128, 192 to 256); `scale` is the model's (the default `1 / sqrt(head_dim)` is for the dimension built).
 
-What 256 has: decode (the queries of a KV head in virtual heads of two), the writers (append, prefill chunks), the
-prefill on DP4A and on tensor cores (sm_80 .. sm_89: its own kernel, CTAs of 4 pairs of warps: a pair does the QK of
-16 rows once, each warp the P V of one half of the output channels; 4x the DP4A kernel and 0.75x the 128-channel
-kernel's flops per second on an RTX 4080; `MLOPS_FBLA_TC_WIDE=0` turns it off), the fused step input (`qkv_at`,
-`qkv_prefill_at`), all tested against the float64 model or bit for bit (`test_fbla`, which runs the 256 cases when
-the library has the dimension; on sm_61 and sm_89). What it has not: the tensor-core prefill on sm_75 (DP4A there),
-the work items of `mlops_fbla_items.h` (`test_items` is 128 only), 384 and 512 channels (shared memory of the decode
-kernels), the Python package.
-
 ## License
 
 GNU AGPL v3 with the Linking and Attribution Exception ([NOTICE](../NOTICE)).

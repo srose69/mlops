@@ -128,6 +128,20 @@ template <int DOFF = 0, int SOFF = 0> __device__ __forceinline__ void cp_async16
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
+// 32-bit shared-memory words at addr + OFF (a pair's exchange: no 64-bit generic pointers kept live)
+template <int OFF = 0> __device__ __forceinline__ void sts32(uint32_t addr, uint32_t v) {
+  asm volatile("st.shared.u32 [%0 + %2], %1;" :: "r"(addr), "r"(v), "n"(OFF) : "memory");
+}
+template <int OFF = 0> __device__ __forceinline__ uint32_t lds32(uint32_t addr) {
+  uint32_t v;
+  asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(addr), "n"(OFF) : "memory");
+  return v;
+}
+__device__ __forceinline__ uint4 lds128s(uint32_t addr) {
+  uint4 v;
+  asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+  return v;
+}
 #endif  // MLOPS_FBLA_TC80
 
 }  // namespace tc

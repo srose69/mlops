@@ -22,6 +22,13 @@ __device__ __forceinline__ uint4 meta128(const uint8_t *p) {
   else return InputLoad<Pos>::get(reinterpret_cast<const uint4 *>(p));
 }
 
+// 16 bytes of KM at the 32-bit offset off: shared memory (off is the shared address) or the image in global memory (off from gb)
+template <class Pos, bool Shared>
+__device__ __forceinline__ uint4 meta128a(const uint8_t *gb, uint32_t off) {
+  if constexpr (Shared) return lds128s(off);
+  else return InputLoad<Pos>::get(reinterpret_cast<const uint4 *>(gb + off));
+}
+
 // 0, data-dependent on b: min(|b|, +0) is +0 for every bit pattern (one FMNMX)
 __device__ __forceinline__ int zero_of(uint32_t b) {
   int z;
@@ -485,10 +492,10 @@ __device__ __forceinline__ void qk_half_w(uint32_t (&acc)[8][4], const uint32_t 
 // q stays in registers (q[hh][r][c]: row g + 8 r, channels 8 c + 2 t, + 1 of half hh): the pair's QK is half the accumulators of a warp alone. As the
 // quant_p1w / quant_p2w, the words from the registers.
 template <int HH, int KS, class Pos, bool Shared>
-__device__ __forceinline__ void quant_p1r(const uint32_t (&q)[H][2][16], const uint8_t *(&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
+__device__ __forceinline__ void quant_p1r(const uint32_t (&q)[H][2][16], const uint8_t *gb, uint32_t (&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
   km[HH] += zk;
-  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16),
-              bw = meta128<Pos, Shared>(km[HH] + 192 * KS + 32);
+  const uint4 s0 = meta128a<Pos, Shared>(gb, km[HH] + 192 * KS), s1 = meta128a<Pos, Shared>(gb, km[HH] + 192 * KS + 16),
+              bw = meta128a<Pos, Shared>(gb, km[HH] + 192 * KS + 32);
   const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}, b[4] = {bw.x, bw.y, bw.z, bw.w};
   unroll<2>([&](auto r) {
     float az[8];
@@ -505,9 +512,9 @@ __device__ __forceinline__ void quant_p1r(const uint32_t (&q)[H][2][16], const u
                __float_as_uint(qp[1][0]) | __float_as_uint(qp[1][1]));
 }
 template <int HH, int KS, class Pos, bool Shared>
-__device__ __forceinline__ void quant_p2r(const uint32_t (&q)[H][2][16], const uint8_t *(&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
+__device__ __forceinline__ void quant_p2r(const uint32_t (&q)[H][2][16], const uint8_t *gb, uint32_t (&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
   km[HH] += zk;
-  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16);
+  const uint4 s0 = meta128a<Pos, Shared>(gb, km[HH] + 192 * KS), s1 = meta128a<Pos, Shared>(gb, km[HH] + 192 * KS + 16);
   const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
   unroll<2>([&](auto h) {
     unroll<2>([&](auto r) {
@@ -523,16 +530,16 @@ __device__ __forceinline__ void quant_p2r(const uint32_t (&q)[H][2][16], const u
   zk = zero_of(qa[0] | qa[1] | qa[2] | qa[3]);
 }
 template <class Pos, bool Shared>
-__device__ __forceinline__ void quantize_r(const uint32_t (&q)[H][2][16], const uint8_t *const (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
+__device__ __forceinline__ void quantize_r(const uint32_t (&q)[H][2][16], const uint8_t *gb, const uint32_t (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
                                            float (&sq)[2], float (&qb)[2]) {
-  const uint8_t *km[H];
+  uint32_t km[H];
   unroll<H>([&](auto hh) { km[hh] = km0[hh]; });
   float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
   int zk = 0;
-  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, km, zk, am, qp); }); });
+  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, gb, km, zk, am, qp); }); });
   quant_scale(zk, sl, am, qp, rq, sq, qb);
   unroll<H>([&](auto hh) {
-    unroll<4>([&](auto ks) { quant_p2r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, km, zk, rq, qa[hh][ks]); });
+    unroll<4>([&](auto ks) { quant_p2r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, gb, km, zk, rq, qa[hh][ks]); });
   });
 }
 // The P words of a warp's 64 tokens (the n-tiles of its token half): pa[q][2 h + r] = PV block 2 half + q's A fragment word (see p_words128)

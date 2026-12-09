@@ -331,13 +331,12 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
     uint32_t qa[H][4][4];
     float sq[2], qb[2];
     {
-      const uint8_t *km0[H];
-      unroll<H>([&](auto hh) { km0[hh] = img0 + (size_t)decltype(hh)::value * TGB + O_KM + 48 * t; });
-      quantize_r<Pos, false>(q, km0, sl, qa, sq, qb);
+      uint32_t km0[H];  // (offsets from the image)
+      unroll<H>([&](auto hh) { km0[hh] = decltype(hh)::value * TGB + O_KM + 48 * t; });
+      quantize_r<Pos, false>(q, img0, km0, sl, qa, sq, qb);
     }
     cp_async_wait<1>();  // K(0)
     __syncthreads();
-    uint32_t *mxs = reinterpret_cast<uint32_t *>(smem + OFF_MX), *pxs = reinterpret_cast<uint32_t *>(smem + OFF_PX);
     for (int j = 0; j < ng; ++j) {
       const uint8_t *im = img0 + j * gstep;
       // QK of the warp's 64 tokens over the head; the maxima of the pair
@@ -346,11 +345,14 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
         constexpr int HH = decltype(hh)::value;
         qk_half_w<HH == 0, HH == H - 1, HH == H - 1>(acc, qa[HH], s0 + OFF_K + KT * HH + (KT / 2) * rl, ko, mx);
       });
-      mxs[(warp * 2 + 0) * 32 + lane] = mx[0];
-      mxs[(warp * 2 + 1) * 32 + lane] = mx[1];
-      bar_sync<64>(1 + pr);
-      mx[0] = max(mx[0], mxs[((warp ^ 1) * 2 + 0) * 32 + lane]);
-      mx[1] = max(mx[1], mxs[((warp ^ 1) * 2 + 1) * 32 + lane]);
+      {  // the maxima: word w of warp at OFF_MX + 256 warp + 128 w + 4 lane
+        const uint32_t own_a = s0 + OFF_MX + 256 * warp + 4 * lane, peer_a = s0 + OFF_MX + 256 * (warp ^ 1) + 4 * lane;
+        sts32<0>(own_a, mx[0]);
+        sts32<128>(own_a, mx[1]);
+        bar_sync<64>(1 + pr);
+        mx[0] = max(mx[0], lds32<0>(peer_a));
+        mx[1] = max(mx[1], lds32<128>(peer_a));
+      }
       __syncthreads();  // every warp has read the K tiles: the next group's
       if (j + 1 < ng) issue_k(j + 1);
       float nb[2], res[2], w[2], ws[2];
@@ -358,11 +360,12 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
       p_bias(mx, sq, nb, res);
       p128_weight(mx, sq, qb, res, on, m, l, o, w);
       p_words64(acc, sq, nb, own);
-      unroll<2>([&](auto qq) { unroll<4>([&](auto i) { pxs[(warp * 8 + 4 * qq + i) * 32 + lane] = own[qq][i]; }); });
+      const uint32_t px_own = s0 + OFF_PX + 1024 * warp + 4 * lane, px_peer = s0 + OFF_PX + 1024 * (warp ^ 1) + 4 * lane;  // word w at + 128 w
+      unroll<2>([&](auto qq) { unroll<4>([&](auto i) { sts32<128 * (4 * decltype(qq)::value + decltype(i)::value)>(px_own, own[qq][i]); }); });
       bar_sync<64>(1 + pr);
       {
         uint32_t peer[2][4];
-        unroll<2>([&](auto qq) { unroll<4>([&](auto i) { peer[qq][i] = pxs[((warp ^ 1) * 8 + 4 * qq + i) * 32 + lane]; }); });
+        unroll<2>([&](auto qq) { unroll<4>([&](auto i) { peer[qq][i] = lds32<128 * (4 * decltype(qq)::value + decltype(i)::value)>(px_peer); }); });
         // the PV block Q = 2 (token half) + q: the warp's own words for its token half, the peer's for the other (selects: no indexing by rl)
         unroll<4>([&](auto Q) { unroll<4>([&](auto i) { pa[Q][i] = (Q >> 1) == rl ? own[Q & 1][i] : peer[Q & 1][i]; }); });
       }
@@ -378,15 +381,15 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
       {
         float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
         int zk = 0;
-        const uint8_t *km[H];
-        unroll<H>([&](auto hh) { km[hh] = smem + OFF_KM + KMBUF * ((j + 1) & 1) + KMB * decltype(hh)::value + 48 * t; });  // (stale at the last group)
+        uint32_t km[H];  // the next group's KM in the shared memory (stale at the last group)
+        unroll<H>([&](auto hh) { km[hh] = s0 + OFF_KM + KMBUF * ((j + 1) & 1) + KMB * decltype(hh)::value + 48 * t; });
         const uint8_t *vmj = im + (size_t)rl * TGB + O_VM + 16 * t;
         pv_group<Pos, false>(o, pa, w, ws, s0 + OFF_V + VT * rl, vo, vmj, [&](auto cb) {
           constexpr int CB = decltype(cb)::value;
-          if constexpr (CB < 4) unroll<H>([&](auto hh) { quant_p1r<decltype(hh)::value, CB, Pos, true>(q, km, zk, am, qp); });
+          if constexpr (CB < 4) unroll<H>([&](auto hh) { quant_p1r<decltype(hh)::value, CB, Pos, true>(q, img0, km, zk, am, qp); });
           if constexpr (CB == 4) quant_scale(zk, sl, am, qp, rq, sq, qb);
-          if constexpr (CB >= 5) unroll<H>([&](auto hh) { quant_p2r<decltype(hh)::value, CB - 5, Pos, true>(q, km, zk, rq, qa[hh][CB - 5]); });
-          if constexpr (CB == 7) unroll<H>([&](auto hh) { quant_p2r<decltype(hh)::value, 3, Pos, true>(q, km, zk, rq, qa[hh][3]); });
+          if constexpr (CB >= 5) unroll<H>([&](auto hh) { quant_p2r<decltype(hh)::value, CB - 5, Pos, true>(q, img0, km, zk, rq, qa[hh][CB - 5]); });
+          if constexpr (CB == 7) unroll<H>([&](auto hh) { quant_p2r<decltype(hh)::value, 3, Pos, true>(q, img0, km, zk, rq, qa[hh][3]); });
         });
       }
       cp_async_wait<0>();  // K(j + 1)
