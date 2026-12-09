@@ -173,17 +173,20 @@ void launch_finish(const PrefillArgs &a, int heads, cudaStream_t stream) { finis
 
 // ---- attention: streaming GEMM tiles -------------------------------------------------------------------
 // PROWS = 8 x consumer warps rows per CTA: BF16 groups first, then closed groups newest first, online softmax. Producer warps decode records into swizzled
-// shared tiles (a ring of half-group stages); consumers compute; they meet at named barriers (stage full / empty) only.
+// shared tiles (a ring of tiles); consumers compute; they meet at named barriers (tile full / empty) only.
+// A tile is the K or the V codes of one half (128 channels) of a head for half a group (64 tokens). The tiles of a half group come in the order K of every
+// half, V of every half: the scores of the halves add before the softmax (K tiles), P then applies to the V of each half (V tiles); a consumer holds one
+// tile at a time, whatever the head dimension.
 
 // Kd[64 tokens][32 words]: word = 4 channels; quad q of a token at q ^ ((token / 4) % 8).
 // Vd[16 token words][128 ch]: word = 4 tokens; quad q at q ^ ((q / 8) % 2).  Every fragment is one LDS.128.
 
-// Consumer lane (r = lane / 16, b = lane % 16), rows 8 warp + 4 r .. + 3: QK tokens 4 b .. + 3, PV channels 8 b .. + 7.
+// Consumer lane (r = lane / 16, b = lane % 16), rows 8 warp + 4 r .. + 3: QK tokens 4 b .. + 3, PV channels 8 b .. + 7 of every half.
 // 8 warps per CTA: 3-bit planes need two producer warps, 4+2 one.
-constexpr int NST = 2, PTH = 256;  // ring stages, threads per CTA
+constexpr int NST = 3, PTH = 256;  // ring stages (tiles), threads per CTA
 template <int CB> struct Warps {
   static constexpr int NCW = CB == 3 ? 6 : 7, NPW = 8 - NCW;  // consumer / producer warps
-  static constexpr int PROWS = 8 * NCW, CTH = 32 * NCW, NLR = 256 / (32 * NPW);  // rows; lane-records per producer thread
+  static constexpr int PROWS = 8 * NCW, CTH = 32 * NCW, NLR = 128 / (32 * NPW);  // rows; lane-records of a tile per producer thread
 };
 enum { BAR_FULL = 1, BAR_EMPTY = 1 + NST, BAR_CONS = 1 + 2 * NST };  // named barrier ids (0: __syncthreads)
 
@@ -201,22 +204,17 @@ __device__ __forceinline__ void bar_arrive(int id, int n) {
 }
 
 struct Stage {
-  struct ClosedStorage {
-    alignas(16) uint32_t kd[64 * 32];
-    alignas(16) uint32_t vd[16 * 128];
-  };
-  struct ExactStorage {
-    alignas(16) uint16_t kx[32 * D], vx[32 * D];
-  };
   union {
-    ClosedStorage c;  // closed half group
-    ExactStorage x;   // a BF16 quarter group (stage 1, before the stream)
-  };
-  alignas(16) uint16_t meta[512];
+    uint32_t kd[64 * 32];  // a K tile
+    uint32_t vd[16 * 128];  // a V tile
+    uint16_t x[32 * D];   // a BF16 quarter group's K or V of one half (the stages 1 and 2 before the stream: kx, vx)
+  } t;
+  alignas(16) uint16_t meta[512];  // the group's metadata of the tile's half: K at 0, V at 256
 };
+static_assert(sizeof(Stage::t) == 8192, "a tile is 8 KB");
 template <int PROWS> struct StreamSmem {
-  Stage st[NST];
-  alignas(16) uint32_t qhat[PROWS][32];  // q-hat of the current group, per row
+  alignas(16) Stage st[NST];
+  alignas(16) uint32_t qhat[PROWS][32];  // q-hat of the current half of the head and group, per row
   alignas(16) uint32_t p[PROWS][16];     // P of the stage: token word u of a row = tokens 4 u .. + 3
   alignas(16) float2 wsp[PROWS][4];      // per row and sub-block of the stage: (2^(m_j - m), sum P_j)
 };
@@ -234,24 +232,25 @@ template <int BITS> __device__ __forceinline__ uint32_t v_value(const Codes<BITS
   return v_slot<BITS>(c, s) >> n;
 }
 
-// Producer: record lanes of a half group (of unit u: the group's place in the head's planes and metadata).  Lane-record
-// index lr: 0 .. 127 the K lanes (sub-block lr / 32, lane lr % 32), 128 .. 255 the V lanes; producer lane pt owns
-// lr = pt + 32 k (the K, then the V lanes it serves).
-template <int CB, int FB> struct HalfRaw { Codes<CB> w[Warps<CB>::NLR]; Codes<FB> f[Warps<CB>::NLR]; uint4 meta[2]; };
+// Producer: the record lanes of a tile: the K (kv = 0) or the V (kv = 1) records of half hh of the head, for half a group (half 0 or 1: sub-blocks 4 half ..
+// + 3) of unit u (the group's place in the head's planes and metadata; the record of sub-block j, half hh is the (j H + hh)-th of a head's).  Lane-record
+// index lr: 0 .. 127, sub-block lr / 32 of the half group, lane lr % 32 of its record; producer lane pt owns lr = pt + 32 NPW k.  The metadata of the half
+// come with every tile (1 KiB).
+template <int CB, int FB> struct TileRaw { Codes<CB> w[Warps<CB>::NLR]; Codes<FB> f[Warps<CB>::NLR]; uint4 meta[2]; };
 template <int CB, int FB, class Pos = Grid>
-__device__ __forceinline__ void half_load(HalfRaw<CB, FB> &h, const uint8_t *coarse_h, const uint8_t *fine_h,
-                                          const uint16_t *meta_h, size_t u, int half, int pt) {
+__device__ __forceinline__ void tile_load(TileRaw<CB, FB> &h, const uint8_t *coarse_h, const uint8_t *fine_h,
+                                          const uint16_t *meta_h, size_t u, int half, int hh, int kv, int pt) {
 #pragma unroll
   for (int k = 0; k < Warps<CB>::NLR; ++k) {
-    const int lr = pt + 32 * Warps<CB>::NPW * k, j4 = (lr & 127) >> 5, l = lr & 31;
-    const size_t sb = u * SBG + 4 * half + j4;
-    const uint8_t *rc = coarse_h + sb * record_bytes<CB>(), *rf = fine_h + sb * record_bytes<FB>();
-    if (lr < 128) { load_k<CB>(h.w[k], rc + 16 * l, l); load_k<FB>(h.f[k], rf + 16 * l, l); }
+    const int lr = pt + 32 * Warps<CB>::NPW * k, j4 = lr >> 5, l = lr & 31;
+    const size_t rec = (u * SBG + 4 * half + j4) * H + hh;
+    const uint8_t *rc = coarse_h + rec * record_bytes<CB>(), *rf = fine_h + rec * record_bytes<FB>();
+    if (!kv) { load_k<CB>(h.w[k], rc + 16 * l, l); load_k<FB>(h.f[k], rf + 16 * l, l); }
     else { load_v<CB>(h.w[k], rec_at(rc, l)); load_v<FB>(h.f[k], rec_at(rf, l)); }
   }
 #pragma unroll
   for (int k = 0; k < 2 / Warps<CB>::NPW; ++k)  // 64 words
-    h.meta[k] = Pos::ro(reinterpret_cast<const uint4 *>(meta_h + u * 512) + pt + 32 * Warps<CB>::NPW * k);
+    h.meta[k] = Pos::ro(reinterpret_cast<const uint4 *>(meta_h + (u * H + hh) * 512) + pt + 32 * Warps<CB>::NPW * k);
 }
 // the fine plane's V slot holding the same (channel, token quad) as coarse slot s
 template <int CB, int FB> __host__ __device__ constexpr int fine_v_slot(int s) {
@@ -267,20 +266,20 @@ template <int CB, int FB> __device__ __forceinline__ uint32_t k_code(const Codes
 template <int CB, int FB> __device__ __forceinline__ uint32_t v_code(const Codes<CB> &c, const Codes<FB> &f, int s) {
   return v_value<CB>(c, s) << FB | v_value<FB>(f, fine_v_slot<CB, FB>(s));
 }
-template <int CB, int FB> __device__ __forceinline__ void half_store(Stage &st, const HalfRaw<CB, FB> &h, int pt) {
+template <int CB, int FB> __device__ __forceinline__ void tile_store(Stage &st, const TileRaw<CB, FB> &h, int kv, int pt) {
 #pragma unroll
   for (int k = 0; k < Warps<CB>::NLR; ++k) {
-    const int lr = pt + 32 * Warps<CB>::NPW * k, j4 = (lr & 127) >> 5, l = lr & 31;
-    if (lr < 128) {  // K lane l: token 16 j4 + l % 16, channels 64 (l / 16) .. + 63 = words 16 (l / 16) ..
-      const int tok = 16 * j4 + (l & 15), hh = l >> 4;
+    const int lr = pt + 32 * Warps<CB>::NPW * k, j4 = lr >> 5, l = lr & 31;
+    if (!kv) {  // K lane l: token 16 j4 + l % 16, channels 64 (l / 16) .. + 63 = words 16 (l / 16) ..
+      const int tok = 16 * j4 + (l & 15), c64 = l >> 4;
 #pragma unroll
       for (int q4 = 0; q4 < 4; ++q4)
-        *reinterpret_cast<uint4 *>(st.c.kd + kd_at(tok, 16 * hh + 4 * q4)) =
+        *reinterpret_cast<uint4 *>(st.t.kd + kd_at(tok, 16 * c64 + 4 * q4)) =
             make_uint4(k_code(h.w[k], h.f[k], 4 * q4), k_code(h.w[k], h.f[k], 4 * q4 + 1),
                        k_code(h.w[k], h.f[k], 4 * q4 + 2), k_code(h.w[k], h.f[k], 4 * q4 + 3));
     } else {  // V lane l: channels 4 l .. + 3 x the sub-block's tokens
 #pragma unroll
-      for (int sl = 0; sl < 16; ++sl) st.c.vd[vd_at(4 * j4 + v_quad<CB>(sl), 4 * l + v_channel<CB>(sl))] = v_code(h.w[k], h.f[k], sl);
+      for (int sl = 0; sl < 16; ++sl) st.t.vd[vd_at(4 * j4 + v_quad<CB>(sl), 4 * l + v_channel<CB>(sl))] = v_code(h.w[k], h.f[k], sl);
     }
   }
 #pragma unroll
@@ -402,21 +401,26 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
   const int bh = Pos::y(), rows = count * a.qg, r0 = Pos::x() * PROWS, n1 = n0 + count;
   if (r0 >= rows) return;  // (CTA-uniform)
   const int p_first = n0 + r0 / a.qg, p_last = n0 + (min(r0 + PROWS, rows) - 1) / a.qg;
-  const int g_lo = p_first / G, g_hi = p_last / G, nhalf = 2 * max(0, g_hi - 1);
+  constexpr int TPH = 2 * H;  // tiles of a half group: the K of every half of the head, then the V of every half
+  const int g_lo = p_first / G, g_hi = p_last / G, nhalf = 2 * max(0, g_hi - 1), ntiles = nhalf * TPH;
   const size_t head = (size_t)bh * a.hs;
-  const uint8_t *coarse_h = a.c.coarse + head * SBG * RC, *fine_h = a.c.fine + head * SBG * record_bytes<FB>();
-  const uint16_t *meta_h = a.c.meta + head * 512;
+  const uint8_t *coarse_h = a.c.coarse + head * SBG * H * RC, *fine_h = a.c.fine + head * SBG * H * record_bytes<FB>();
+  const uint16_t *meta_h = a.c.meta + head * 512 * H;
   auto group_of = [&](int it) { return g_hi - 1 - (it >> 1); };  // newest closed group first
 
-  if (warp >= NCW) {  // ---- producer: the closed groups' half groups into the ring -------------------------
+  if (warp >= NCW) {  // ---- producer: the closed groups' tiles into the ring ---------------------------------
     const int pt = t - CTH;
-    HalfRaw<CB, FB> raw;
-    if (nhalf) half_load<CB, FB, Pos>(raw, coarse_h, fine_h, meta_h, (size_t)group_of(0) * a.gs, 0, pt);
-    for (int it = 0; it < nhalf; ++it) {
-      if (it == 1 || it >= NST) bar_sync(BAR_EMPTY + it % NST, PTH);  // stage 1 first holds the BF16 groups
-      half_store(sm.st[it % NST], raw, pt);
-      bar_arrive(BAR_FULL + it % NST, PTH);
-      if (it + 1 < nhalf) half_load<CB, FB, Pos>(raw, coarse_h, fine_h, meta_h, (size_t)group_of(it + 1) * a.gs, (it + 1) & 1, pt);
+    TileRaw<CB, FB> raw;
+    auto load = [&](int tt) {  // tile tt: half group tt / TPH, K (s < H) or V of half s % H
+      const int it = tt / TPH, s = tt % TPH;
+      tile_load<CB, FB, Pos>(raw, coarse_h, fine_h, meta_h, (size_t)group_of(it) * a.gs, it & 1, s % H, s >= H, pt);
+    };
+    if (ntiles) load(0);
+    for (int tt = 0; tt < ntiles; ++tt) {
+      if (tt) bar_sync(BAR_EMPTY + tt % NST, PTH);  // the stages 1 and 2 first hold the BF16 groups; then the consumers release the tile tt - NST
+      tile_store(sm.st[tt % NST], raw, (tt % TPH) >= H, pt);
+      bar_arrive(BAR_FULL + tt % NST, PTH);
+      if (tt + 1 < ntiles) load(tt + 1);
     }
     return;
   }
@@ -433,13 +437,15 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
     own[i] = pos[i] / G;
     m[i] = -INFINITY; l[i] = 0.f;
   }
-  // o, and the current group's A = sum w y (codes) and B = sum w sum P
-  float o[4][8], A[4][8], Bg[4];
+  // o, and the current group's A = sum w y (codes) and B = sum w sum P; o and A: the lane's 8 channels of every half of the head
+  float o[4][H][8], A[4][H][8], Bg[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     Bg[i] = 0.f;
 #pragma unroll
-    for (int c = 0; c < 8; ++c) o[i][c] = A[i][c] = 0.f;
+    for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+      for (int c = 0; c < 8; ++c) o[i][hh][c] = A[i][hh][c] = 0.f;
   }
   // FA update: block maxima mb, sums sp.  Row m moves only when a block exceeds it by more than 8 (log2, one
   // ballot), so w = 2^(mb - m) <= 2^8 and the rescale is rare.  l is per lane, reduced over 16 lanes in row_l.
@@ -457,7 +463,9 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
             const float al = ex2(m[i] - mx);
             l[i] *= al; Bg[i] *= al;
 #pragma unroll
-            for (int c = 0; c < 8; ++c) { o[i][c] *= al; A[i][c] *= al; }
+            for (int hh = 0; hh < H; ++hh)
+#pragma unroll
+              for (int c = 0; c < 8; ++c) { o[i][hh][c] *= al; A[i][hh][c] *= al; }
           }
           m[i] = mx;
         }
@@ -476,56 +484,59 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
   // ---- the BF16 groups: the sink (group 0, for rows whose own group is later) and the rows' own groups, by
   // quarter groups (32 tokens, 2 sub-blocks) in stage 1's memory; QK lanes take tokens 2 b, 2 b + 1 -----------
   {
-    const size_t eh = (size_t)bh * G * D, ih = (size_t)bh * a.count * D;
+    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
     const uint16_t *sink_k = a.c.exact_sink_k + eh, *sink_v = a.c.exact_sink_v + eh;
     const uint16_t *open_k = a.c.exact_open_k + eh, *open_v = a.c.exact_open_v + eh;
     const uint16_t *in_k = a.k + ih, *in_v = a.v + ih;
-    uint16_t *kx = sm.st[1].x.kx, *vx = sm.st[1].x.vx;
+    uint16_t *kx = sm.st[1].t.x, *vx = sm.st[2].t.x;  // (a half of the quarter's K, of its V: 32 tokens x 128 channels)
     const uint4 *qrow[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) qrow[i] = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, valid[i] ? r0 + rr + i : r0) * D);
+    for (int i = 0; i < 4; ++i) qrow[i] = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, valid[i] ? r0 + rr + i : r0) * DT);
     for (int gx = 0; gx <= g_hi; ++gx) {
       if (gx > 0 && gx < g_lo) continue;  // neither the sink nor any row's own group
       for (int qtr = 0; qtr < 4; ++qtr) {
         const int t0 = gx * G + 32 * qtr;
         if (t0 >= n1 || t0 > p_last) break;
-        bar_sync(BAR_CONS, CTH);
-        for (int e = t; e < 32 * 16 * 2; e += CTH) {  // K, V rows of the quarter; K quads swizzled by token
-          const int x = e >> 9, tk = (e >> 4) & 31, qd = e & 15, pt = min(t0 + tk, n1 - 1);
-          const uint4 v = Pos::ro(reinterpret_cast<const uint4 *>(token_row(x ? sink_v : sink_k, x ? open_v : open_k,
-                                                                           x ? in_v : in_k, n0, pt)) + qd);
-          if (x) reinterpret_cast<uint4 *>(vx)[tk * 16 + qd] = v;
-          else reinterpret_cast<uint4 *>(kx)[tk * 16 + (qd ^ (tk & 15))] = v;
-        }
-        bar_sync(BAR_CONS, CTH);
         bool inc[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) inc[i] = valid[i] && (gx == own[i] || (gx == 0 && own[i] > 0)) && t0 <= pos[i];
-        if (!__any_sync(FULL, inc[0] || inc[1] || inc[2] || inc[3])) continue;
+        const bool act = __any_sync(FULL, inc[0] || inc[1] || inc[2] || inc[3]);  // (a warp without a row here skips the compute, not the barriers)
         float sc[4][2];
 #pragma unroll
         for (int i = 0; i < 4; ++i) sc[i][0] = sc[i][1] = 0.f;
-#pragma unroll 2
-        for (int e = 0; e < 16; ++e) {  // 8 channels per step
-          float k8[2][8];
 #pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int tk = 2 * b + k;
-            const uint4 kk = reinterpret_cast<const uint4 *>(kx)[tk * 16 + (e ^ (tk & 15))];
-            bf16x4(kk.x, kk.y, k8[k]); bf16x4(kk.z, kk.w, k8[k] + 4);
+        for (int hh = 0; hh < H; ++hh) {  // the K of each half of the head, its scores added
+          bar_sync(BAR_CONS, CTH);
+          for (int e = t; e < 32 * 16; e += CTH) {  // K rows of the quarter, channels 128 hh ..; quads swizzled by token
+            const int tk = e >> 4, qd = e & 15, pt = min(t0 + tk, n1 - 1);
+            reinterpret_cast<uint4 *>(kx)[tk * 16 + (qd ^ (tk & 15))] =
+                Pos::ro(reinterpret_cast<const uint4 *>(token_row(sink_k, open_k, in_k, n0, pt)) + 16 * hh + qd);
           }
+          bar_sync(BAR_CONS, CTH);
+          if (!act) continue;
+#pragma unroll 2
+          for (int e = 0; e < 16; ++e) {  // 8 channels per step
+            float k8[2][8];
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const uint4 qq = Pos::ro(qrow[i] + e);
-            float q8[8];
-            bf16x4(qq.x, qq.y, q8); bf16x4(qq.z, qq.w, q8 + 4);
+            for (int k = 0; k < 2; ++k) {
+              const int tk = 2 * b + k;
+              const uint4 kk = reinterpret_cast<const uint4 *>(kx)[tk * 16 + (e ^ (tk & 15))];
+              bf16x4(kk.x, kk.y, k8[k]); bf16x4(kk.z, kk.w, k8[k] + 4);
+            }
 #pragma unroll
-            for (int x = 0; x < 8; ++x) {
-              const float qs = q8[x] * a.scale_log2;
-              sc[i][0] = fmaf(qs, k8[0][x], sc[i][0]); sc[i][1] = fmaf(qs, k8[1][x], sc[i][1]);
+            for (int i = 0; i < 4; ++i) {
+              const uint4 qq = Pos::ro(qrow[i] + 16 * hh + e);
+              float q8[8];
+              bf16x4(qq.x, qq.y, q8); bf16x4(qq.z, qq.w, q8 + 4);
+#pragma unroll
+              for (int x = 0; x < 8; ++x) {
+                const float qs = q8[x] * a.scale_log2;
+                sc[i][0] = fmaf(qs, k8[0][x], sc[i][0]); sc[i][1] = fmaf(qs, k8[1][x], sc[i][1]);
+              }
             }
           }
         }
+        if (act) {
         float mb[4], sp[4], w[4];
         uint32_t pw[4];
 #pragma unroll
@@ -561,72 +572,96 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
           if (!(b & 7)) sm.wsp[rr + i][b >> 3] = make_float2(w[i], sp[i]);
         }
         __syncwarp();
+        }  // (act)
+#pragma unroll
+        for (int hh = 0; hh < H; ++hh) {  // P applies to the V of each half of the head
+          bar_sync(BAR_CONS, CTH);
+          for (int e = t; e < 32 * 16; e += CTH) {  // V rows of the quarter, channels 128 hh ..
+            const int tk = e >> 4, qd = e & 15, pt = min(t0 + tk, n1 - 1);
+            reinterpret_cast<uint4 *>(vx)[tk * 16 + qd] =
+                Pos::ro(reinterpret_cast<const uint4 *>(token_row(sink_v, open_v, in_v, n0, pt)) + 16 * hh + qd);
+          }
+          bar_sync(BAR_CONS, CTH);
+          if (!act) continue;
 #pragma unroll 1
-        for (int j = 0; j < 2; ++j) {
-          float y[4][8];
+          for (int j = 0; j < 2; ++j) {
+            float y[4][8];
 #pragma unroll
-          for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int c = 0; c < 8; ++c) y[i][c] = 0.f;
+              for (int c = 0; c < 8; ++c) y[i][c] = 0.f;
 #pragma unroll 4
-          for (int tk = 16 * j; tk < 16 * j + 16; ++tk) {
-            const uint4 vv = reinterpret_cast<const uint4 *>(vx)[tk * 16 + b];
-            float v8[8];
-            bf16x4(vv.x, vv.y, v8); bf16x4(vv.z, vv.w, v8 + 4);
+            for (int tk = 16 * j; tk < 16 * j + 16; ++tk) {
+              const uint4 vv = reinterpret_cast<const uint4 *>(vx)[tk * 16 + b];
+              float v8[8];
+              bf16x4(vv.x, vv.y, v8); bf16x4(vv.z, vv.w, v8 + 4);
+#pragma unroll
+              for (int i = 0; i < 4; ++i) {
+                const float p = __uint_as_float(MAGIC | ((sm.p[rr + i][tk >> 2] >> (8 * (tk & 3))) & 255u)) - MAGICF;
+#pragma unroll
+                for (int c = 0; c < 8; ++c) y[i][c] = fmaf(p, v8[c], y[i][c]);
+              }
+            }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              const float p = __uint_as_float(MAGIC | ((sm.p[rr + i][tk >> 2] >> (8 * (tk & 3))) & 255u)) - MAGICF;
+              const float wj = sm.wsp[rr + i][j].x;
 #pragma unroll
-              for (int c = 0; c < 8; ++c) y[i][c] = fmaf(p, v8[c], y[i][c]);
+              for (int c = 0; c < 8; ++c) o[i][hh][c] = fmaf(wj, y[i][c], o[i][hh][c]);
             }
-          }
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const float wj = sm.wsp[rr + i][j].x;
-#pragma unroll
-            for (int c = 0; c < 8; ++c) o[i][c] = fmaf(wj, y[i][c], o[i][c]);
           }
         }
         __syncwarp();
       }
     }
   }
-  if (nhalf) bar_arrive(BAR_EMPTY + 1, PTH);  // stage 1 is the producer's
+  if (nhalf) { bar_arrive(BAR_EMPTY + 1, PTH); bar_arrive(BAR_EMPTY + 2, PTH); }  // the stages 1 and 2 are the producer's
 
   // ---- the closed groups, streamed newest first -------------------------------------------------------
-  uint4 qv4[4];  // the quantizing lane's 32 channels of row 8 warp + lane / 4
-  {
-    const int qrow_q = 8 * warp + (lane >> 2);
-    const uint4 *qp = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, min(r0 + qrow_q, rows - 1)) * D) + 4 * (lane & 3);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) qv4[i] = r0 + qrow_q < rows ? Pos::ro(qp + i) : make_uint4(0u, 0u, 0u, 0u);
-  }
-  float2 rcv[4];  // per row (sq, q . base_K) of the current group
-  for (int it = 0; it < nhalf; ++it) {
+  const int qrow_q = 8 * warp + (lane >> 2);  // the quantizing lane's row: its 32 channels of each half of the head
+  const uint4 *qp = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, min(r0 + qrow_q, rows - 1)) * DT) + 4 * (lane & 3);
+  for (int it = 0, tt = 0; it < nhalf; ++it) {  // the half groups; tt: the tile of the ring
     const int g = group_of(it), half = it & 1;
-    const Stage &st = sm.st[it % NST];
-    bar_sync(BAR_FULL + it % NST, PTH);
     bool inc[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) inc[i] = valid[i] && g < own[i];
-    if (__any_sync(FULL, inc[0] || inc[1] || inc[2] || inc[3])) {
-      if (!half) {
+    const bool act = __any_sync(FULL, inc[0] || inc[1] || inc[2] || inc[3]);  // (a warp takes both halves of a group or neither)
+    // the K of each half of the head: q-hat of the half, its scores add up
+    float acc[4][4];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh, ++tt) {
+      const Stage &st = sm.st[tt % NST];
+      bar_sync(BAR_FULL + tt % NST, PTH);
+      if (act) {
+        uint4 qv4[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qv4[i] = r0 + qrow_q < rows ? Pos::ro(qp + 16 * hh + i) : make_uint4(0u, 0u, 0u, 0u);
         const float2 rq = quantize_warp(a, st.meta, sm.qhat, warp, lane, qv4);
+        float2 rcv[4];  // per row (sq, q . base_K) of the half
 #pragma unroll
         for (int i = 0; i < 4; ++i) {  // row rr + i was quantized by lane 4 (rr + i - 8 warp)
           const int src = 4 * (rr + i - 8 * warp);
           rcv[i] = make_float2(__shfl_sync(FULL, rq.x, src), __shfl_sync(FULL, rq.y, src));
         }
+        float x[4][4];
+        qk_tile(sm.qhat, st.t.kd, rr, b, x);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const float s = fmaf(rcv[i].x, x[i][k], rcv[i].y);
+            acc[i][k] = hh ? acc[i][k] + s : s;
+          }
       }
-      float x[4][4];
-      qk_tile(sm.qhat, st.c.kd, rr, b, x);
+      if (tt < ntiles - NST) bar_arrive(BAR_EMPTY + tt % NST, PTH);
+    }
+    if (act) {
       // softmax of the stage, every step over the 4 rows at once (independent chains)
       float sc[4][4], mb[4], sp[4], w[4];
       uint32_t pw[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) sc[i][k] = inc[i] ? fmaf(rcv[i].x, x[i][k], rcv[i].y) : -INFINITY;
+        for (int k = 0; k < 4; ++k) sc[i][k] = inc[i] ? acc[i][k] : -INFINITY;
         mb[i] = fmaxf(fmaxf(sc[i][0], sc[i][1]), fmaxf(sc[i][2], sc[i][3]));
       }
 #pragma unroll
@@ -646,54 +681,63 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
         if (!(b & 3)) sm.wsp[rr + i][b >> 2] = make_float2(w[i], sp[i]);
       }
       __syncwarp();
-      // P V of the stage's 4 sub-blocks into the group's A and B
+    }
+    // the V of each half of the head: P V of the stage's 4 sub-blocks into the group's A (per half) and B
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh, ++tt) {
+      const Stage &st = sm.st[tt % NST];
+      bar_sync(BAR_FULL + tt % NST, PTH);
+      if (act) {
 #pragma unroll 1
-      for (int j = 0; j < 4; ++j) {
-        uint32_t acc[4][8];
+        for (int j = 0; j < 4; ++j) {
+          uint32_t cnt[4][8];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+          for (int i = 0; i < 4; ++i)
 #pragma unroll
-          for (int c = 0; c < 8; ++c) acc[i][c] = MAGIC;
-        uint4 pq[4];
+            for (int c = 0; c < 8; ++c) cnt[i][c] = MAGIC;
+          uint4 pq[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) pq[i] = *reinterpret_cast<const uint4 *>(&sm.p[rr + i][4 * j]);
+          for (int i = 0; i < 4; ++i) pq[i] = *reinterpret_cast<const uint4 *>(&sm.p[rr + i][4 * j]);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-          const uint4 v0 = *reinterpret_cast<const uint4 *>(st.c.vd + vd_at(4 * j + u, 8 * b));
-          const uint4 v1 = *reinterpret_cast<const uint4 *>(st.c.vd + vd_at(4 * j + u, 8 * b + 4));
-          const uint32_t vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+          for (int u = 0; u < 4; ++u) {
+            const uint4 v0 = *reinterpret_cast<const uint4 *>(st.t.vd + vd_at(4 * j + u, 8 * b));
+            const uint4 v1 = *reinterpret_cast<const uint4 *>(st.t.vd + vd_at(4 * j + u, 8 * b + 4));
+            const uint32_t vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const uint32_t pwd = u == 0 ? pq[i].x : u == 1 ? pq[i].y : u == 2 ? pq[i].z : pq[i].w;
+#pragma unroll
+              for (int c = 0; c < 8; ++c) cnt[i][c] = dp4a_uu(pwd, vv[c], cnt[i][c]);
+            }
+          }
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
-            const uint32_t pwd = u == 0 ? pq[i].x : u == 1 ? pq[i].y : u == 2 ? pq[i].z : pq[i].w;
+            const float2 ws = sm.wsp[rr + i][j];
+            if (!hh) Bg[i] = fmaf(ws.x, ws.y, Bg[i]);  // (the sums of P are the head's: once)
 #pragma unroll
-            for (int c = 0; c < 8; ++c) acc[i][c] = dp4a_uu(pwd, vv[c], acc[i][c]);
+            for (int c = 0; c < 8; ++c) A[i][hh][c] = fmaf(ws.x, isum(cnt[i][c]), A[i][hh][c]);
           }
         }
+        if (half) {  // group end: o += vs A + vb B, the half's metadata with the tile
+          const uint4 m0 = *reinterpret_cast<const uint4 *>(st.meta + 256 + 8 * (2 * b));
+          const uint4 m1 = *reinterpret_cast<const uint4 *>(st.meta + 256 + 8 * (2 * b + 1));
+          float vb[8], vs[8];
+          bf16x4(m0.x, m0.y, vb); bf16x4(m0.z, m0.w, vs); bf16x4(m1.x, m1.y, vb + 4); bf16x4(m1.z, m1.w, vs + 4);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float2 ws = sm.wsp[rr + i][j];
-          Bg[i] = fmaf(ws.x, ws.y, Bg[i]);
+          for (int i = 0; i < 4; ++i)
 #pragma unroll
-          for (int c = 0; c < 8; ++c) A[i][c] = fmaf(ws.x, isum(acc[i][c]), A[i][c]);
+            for (int c = 0; c < 8; ++c) {
+              o[i][hh][c] = fmaf(vs[c], A[i][hh][c], fmaf(vb[c], Bg[i], o[i][hh][c]));
+              A[i][hh][c] = 0.f;
+            }
         }
       }
-      if (half) {  // group end: o += vs A + vb B
-        const uint4 m0 = *reinterpret_cast<const uint4 *>(st.meta + 256 + 8 * (2 * b));
-        const uint4 m1 = *reinterpret_cast<const uint4 *>(st.meta + 256 + 8 * (2 * b + 1));
-        float vb[8], vs[8];
-        bf16x4(m0.x, m0.y, vb); bf16x4(m0.z, m0.w, vs); bf16x4(m1.x, m1.y, vb + 4); bf16x4(m1.z, m1.w, vs + 4);
+      if (tt < ntiles - NST) bar_arrive(BAR_EMPTY + tt % NST, PTH);
+    }
+    if (act && half) {  // (A and B are closed by the group's end, the sums of P with the last half's V)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-#pragma unroll
-          for (int c = 0; c < 8; ++c) {
-            o[i][c] = fmaf(vs[c], A[i][c], fmaf(vb[c], Bg[i], o[i][c]));
-            A[i][c] = 0.f;
-          }
-          Bg[i] = 0.f;
-        }
-      }
-    }  // (a warp takes both halves of a group or neither: A and B are always closed by the group's end)
-    if (it < nhalf - NST) bar_arrive(BAR_EMPTY + it % NST, PTH);
+      for (int i = 0; i < 4; ++i) Bg[i] = 0.f;
+    }
   }
 
   float lt[4];  // every lane reduces every row (row_l shuffles over the whole warp), before the validity test
@@ -704,10 +748,13 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
     if (!valid[i]) continue;
     const size_t qr = orow_of(a, bh, r0 + rr + i);
     const float inv = 1.f / lt[i];
-    uint32_t w[4];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) w[c] = to_bf16(o[i][2 * c] * inv) | (uint32_t)to_bf16(o[i][2 * c + 1] * inv) << 16;
-    reinterpret_cast<uint4 *>(a.out + qr)[b] = make_uint4(w[0], w[1], w[2], w[3]);
+    for (int hh = 0; hh < H; ++hh) {
+      uint32_t w[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) w[c] = to_bf16(o[i][hh][2 * c] * inv) | (uint32_t)to_bf16(o[i][hh][2 * c + 1] * inv) << 16;
+      reinterpret_cast<uint4 *>(a.out + qr)[16 * hh + b] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
   }
 }
 template <int CB, int FB>
