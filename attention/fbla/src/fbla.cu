@@ -66,12 +66,6 @@ bool valid_head_dim(const mlops_fbla_config *c) {
   const int hd = head_dim_of(c);
   return hd % 8 == 0 && hd > MLOPS_FBLA_D - 128 && hd <= MLOPS_FBLA_D;
 }
-// the work items describe the head of the build's dimension (their ranges and entries are those of its rows)
-bool items_dim(const mlops_fbla_config *c) {
-  if (c && head_dim_of(c) == MLOPS_FBLA_D) return true;
-  fail(MLOPS_FBLA_INVALID_VALUE, "the work items are for the head dimension of the build (%d)", MLOPS_FBLA_D);
-  return false;
-}
 // both strides given (positive) or neither, and a head dimension this build has
 bool valid_layout(const mlops_fbla_config *c) {
   return ((c->head_stride == 0 && c->group_stride == 0) || (c->head_stride > 0 && c->group_stride > 0)) && valid_head_dim(c);
@@ -462,6 +456,7 @@ int copy_plan(mlops_fbla_items *out, int max, mlops_fbla_items *p, int n, const 
     return -1;
   }
   for (int i = 0; i < n; ++i) {
+    p[i].head_dim = head_dim_of(c);  // (the rows' channels; the build's dimension: the smallest multiple of 128 that holds it)
     p[i].geom[MLOPS_FBLA_GEOM_CAPACITY_GROUPS] = (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
     p[i].geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] = c->head_stride ? c->head_stride : p[i].geom[MLOPS_FBLA_GEOM_CAPACITY_GROUPS];
     p[i].geom[MLOPS_FBLA_GEOM_GROUP_STRIDE] = c->group_stride ? c->group_stride : 1;
@@ -480,7 +475,7 @@ static_assert(sizeof(mlops_fbla_detail::QkvArgs) <= MLOPS_FBLA_ITEM_ARGS_BYTES, 
 extern "C" int mlops_fbla_prefill_at_items(const mlops_fbla_config *c, const int *length, const int *count, int max_count,
                                            const uint16_t *q, const uint16_t *k, const uint16_t *v,
                                            const mlops_fbla_cache *cache, uint16_t *output, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
+  if (!valid_plan_output(passes, max)) return -1;
   mlops_fbla_items p[5]{};
   mlops_fbla_detail::PrefillArgs a{};
   const mlops_fbla_status st = prefill_at_args("mlops_fbla_prefill_at_items", c, length, count, max_count, q, k, v, cache,
@@ -493,7 +488,7 @@ extern "C" int mlops_fbla_prefill_at_items(const mlops_fbla_config *c, const int
 
 extern "C" int mlops_fbla_append_at_items(const mlops_fbla_config *c, const int *length, const uint16_t *k, const uint16_t *v,
                                           const mlops_fbla_cache *cache, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
+  if (!valid_plan_output(passes, max)) return -1;
   mlops_fbla_items p[5]{};
   mlops_fbla_detail::PrefillArgs a{};
   const mlops_fbla_status st = prefill_at_args("mlops_fbla_append_at_items", c, length, nullptr, 1, nullptr, k, v, cache,
@@ -507,7 +502,7 @@ extern "C" int mlops_fbla_append_at_items(const mlops_fbla_config *c, const int 
 extern "C" int mlops_fbla_decode_at_items(const mlops_fbla_config *c, const int *length, const uint16_t *q,
                                           const mlops_fbla_cache *cache, uint16_t *output, void *scratch, size_t scratch_bytes,
                                           int per_head, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
+  if (!valid_plan_output(passes, max)) return -1;
   if (!length) { fail(MLOPS_FBLA_INVALID_VALUE, "mlops_fbla_decode_at_items: null length"); return -1; }
   mlops_fbla_items p[4]{};
   mlops_fbla_detail::Args a{};
@@ -528,7 +523,7 @@ extern "C" int mlops_fbla_decode_at_items(const mlops_fbla_config *c, const int 
 
 extern "C" int mlops_fbla_qkv_at_items(const mlops_fbla_config *c, const int *length, const mlops_fbla_token *token,
                                        const mlops_fbla_cache *cache, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
+  if (!valid_plan_output(passes, max)) return -1;
   if (!length) { fail(MLOPS_FBLA_INVALID_VALUE, "mlops_fbla_qkv_at_items: null length"); return -1; }
   mlops_fbla_items p[1]{};
   mlops_fbla_detail::QkvArgs a{};
@@ -541,7 +536,7 @@ extern "C" int mlops_fbla_qkv_at_items(const mlops_fbla_config *c, const int *le
 extern "C" int mlops_fbla_qkv_prefill_at_items(const mlops_fbla_config *c, const int *length, const int *count, int max_count,
                                                const mlops_fbla_token *token, uint16_t *q_out, uint16_t *k_out, uint16_t *v_out,
                                                mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
+  if (!valid_plan_output(passes, max)) return -1;
   mlops_fbla_detail::QkvChunkArgs a;
   if (qkv_chunk_args("mlops_fbla_qkv_prefill_at_items", c, length, count, max_count, token, q_out, k_out, v_out, a) != MLOPS_FBLA_OK) return -1;
   mlops_fbla_items p[1]{};
@@ -612,7 +607,7 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
   const int x = item % gx, z = item / (gx * (int)p.geom[1]);
   const int y = p.kind == MLOPS_FBLA_ITEM_FINISH || p.kind == MLOPS_FBLA_ITEM_QKV ? x : (item / gx) % (int)p.geom[1];
   const int G = MLOPS_FBLA_GROUP, D = MLOPS_FBLA_D, SBG = G / MLOPS_FBLA_SUBBLOCK;
-  const long long row = 2 * D, HH = D / 128 /* halves of a head: a group's records and metadata are HH times as many */, cgu = (int)p.geom[MLOPS_FBLA_GEOM_CAPACITY_GROUPS], RC = p.geom[MLOPS_FBLA_GEOM_COARSE_BYTES], RF = p.geom[MLOPS_FBLA_GEOM_FINE_BYTES], hs = p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] ? p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] : cgu,
+  const long long hd = p.head_dim ? p.head_dim : D, row = 2 * hd /* the caller's rows */, wrow = 2 * D /* the sink's and open group's */, HH = D / 128 /* halves of a head: a group's records and metadata are HH times as many */, cgu = (int)p.geom[MLOPS_FBLA_GEOM_CAPACITY_GROUPS], RC = p.geom[MLOPS_FBLA_GEOM_COARSE_BYTES], RF = p.geom[MLOPS_FBLA_GEOM_FINE_BYTES], hs = p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] ? p.geom[MLOPS_FBLA_GEOM_HEAD_STRIDE] : cgu,
                 gs = p.geom[MLOPS_FBLA_GEOM_GROUP_STRIDE];
   int n = 0;
   auto put = [&](int arg, int write, long long offset, long long bytes, long long stride, int rows) {
@@ -644,10 +639,10 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
       case MLOPS_FBLA_ITEM_CLOSE:
         put(MLOPS_FBLA_ARG_K, 0, y * cnt * row, row, row, (int)cnt);
         put(MLOPS_FBLA_ARG_V, 0, y * cnt * row, row, row, (int)cnt);
-        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * row, row, row, G);
+        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * wrow, wrow, wrow, G);
         cache_units(y, 1, MLOPS_FBLA_ARG_COARSE, SBG * HH * RC);
         cache_units(y, 1, MLOPS_FBLA_ARG_FINE, SBG * HH * RF);
         cache_units(y, 1, MLOPS_FBLA_ARG_META, 512 * 2 * HH);
@@ -670,10 +665,10 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
         put(MLOPS_FBLA_ARG_Q, 0, (long long)(y * a.qg) * cnt * row, row, row, rows);
         put(MLOPS_FBLA_ARG_K, 0, y * cnt * row, row, row, (int)cnt);
         put(MLOPS_FBLA_ARG_V, 0, y * cnt * row, row, row, (int)cnt);
-        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * row, row, row, G);
+        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * wrow, wrow, wrow, G);
         cache_units(y, 0, MLOPS_FBLA_ARG_COARSE, SBG * HH * RC);
         cache_units(y, 0, MLOPS_FBLA_ARG_FINE, SBG * HH * RF);
         cache_units(y, 0, MLOPS_FBLA_ARG_META, 512 * 2 * HH);
@@ -687,10 +682,10 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
         put(MLOPS_FBLA_ARG_Q, 0, (long long)y * cnt * row, row, row, (int)cnt);
         put(MLOPS_FBLA_ARG_K, 0, kh * cnt * row, row, row, (int)cnt);
         put(MLOPS_FBLA_ARG_V, 0, kh * cnt * row, row, row, (int)cnt);
-        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)kh * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)kh * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)kh * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)kh * G * row, row, row, G);
+        put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)kh * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)kh * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)kh * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)kh * G * wrow, wrow, wrow, G);
         cache_units(kh, 0, MLOPS_FBLA_ARG_IMAGES, mlops_fbla_detail::IMAGE_SLOT);
         if (p.geom[11] <= 1) put_out(y, 1);
         else {
@@ -712,10 +707,10 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
       case MLOPS_FBLA_ITEM_FINISH:
         put(MLOPS_FBLA_ARG_K, 0, y * cnt * row, row, row, (int)cnt);
         put(MLOPS_FBLA_ARG_V, 0, y * cnt * row, row, row, (int)cnt);
-        put(MLOPS_FBLA_ARG_SINK_K, 1, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_SINK_V, 1, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_K, 1, (long long)y * G * row, row, row, G);
-        put(MLOPS_FBLA_ARG_OPEN_V, 1, (long long)y * G * row, row, row, G);
+        put(MLOPS_FBLA_ARG_SINK_K, 1, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_SINK_V, 1, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_K, 1, (long long)y * G * wrow, wrow, wrow, G);
+        put(MLOPS_FBLA_ARG_OPEN_V, 1, (long long)y * G * wrow, wrow, wrow, G);
         position();
         break;
       default:
@@ -733,16 +728,16 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
       put(MLOPS_FBLA_ARG_TQN, 0, 0, row, 0, 1);  // (the norm weights and the frequencies: head-invariant)
       put(MLOPS_FBLA_ARG_TKN, 0, 0, row, 0, 1);
     }
-    put(MLOPS_FBLA_ARG_TFREQ, 0, 0, (D / 2) * sizeof(mlops_rope_detail::Freq), 0, 1);
+    put(MLOPS_FBLA_ARG_TFREQ, 0, 0, (hd / 2) * sizeof(mlops_rope_detail::Freq), 0, 1);
     put(MLOPS_FBLA_ARG_TQ_OUT, 1, (long long)y * q.p.qg * row, row, row, q.p.qg);
-    put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_SINK_K, 1, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_SINK_V, 1, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_OPEN_K, 1, (long long)y * G * row, row, row, G);
-    put(MLOPS_FBLA_ARG_OPEN_V, 1, (long long)y * G * row, row, row, G);
+    put(MLOPS_FBLA_ARG_OPEN_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_OPEN_V, 0, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_SINK_K, 0, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_SINK_V, 0, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_SINK_K, 1, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_SINK_V, 1, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_OPEN_K, 1, (long long)y * G * wrow, wrow, wrow, G);
+    put(MLOPS_FBLA_ARG_OPEN_V, 1, (long long)y * G * wrow, wrow, wrow, G);
     cache_units(y, 1, MLOPS_FBLA_ARG_COARSE, SBG * HH * RC);
     cache_units(y, 1, MLOPS_FBLA_ARG_FINE, SBG * HH * RF);
     cache_units(y, 1, MLOPS_FBLA_ARG_META, 512 * 2 * HH);
@@ -761,7 +756,7 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
       put(MLOPS_FBLA_ARG_TQN, 0, 0, row, 0, 1);
       put(MLOPS_FBLA_ARG_TKN, 0, 0, row, 0, 1);
     }
-    put(MLOPS_FBLA_ARG_TFREQ, 0, 0, (D / 2) * sizeof(mlops_rope_detail::Freq), 0, 1);
+    put(MLOPS_FBLA_ARG_TFREQ, 0, 0, (hd / 2) * sizeof(mlops_rope_detail::Freq), 0, 1);
     put(MLOPS_FBLA_ARG_Q, 1, ((long long)y * q.qg * q.count + i0) * row, rows * row, (long long)q.count * row, q.qg);
     put(MLOPS_FBLA_ARG_K, 1, ((long long)y * q.count + i0) * row, rows * row, 0, 1);
     put(MLOPS_FBLA_ARG_V, 1, ((long long)y * q.count + i0) * row, rows * row, 0, 1);
@@ -786,7 +781,7 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
         units_d(0, MLOPS_FBLA_ARG_FINE, SBG * HH * RF);
         units_d(0, MLOPS_FBLA_ARG_META, 512 * 2 * HH);
         for (int arg : {MLOPS_FBLA_ARG_SINK_K, MLOPS_FBLA_ARG_SINK_V, MLOPS_FBLA_ARG_OPEN_K, MLOPS_FBLA_ARG_OPEN_V})
-          put(arg, 0, (long long)kh * G * row, row, row, G);
+          put(arg, 0, (long long)kh * G * wrow, wrow, wrow, G);
         put(MLOPS_FBLA_ARG_SCRATCH, 1, o_lse + (long long)row0 * d.nblocks * 4, 4, 4, qg * d.nblocks);
         put(MLOPS_FBLA_ARG_SCRATCH, 1, o_part + (long long)row0 * d.ctas * (2 + D) * 4, (2 + D) * 4, (2 + D) * 4, qg * d.ctas);
         put(MLOPS_FBLA_ARG_LENGTH, 0, 0, 4LL * (d.lstride ? d.batch : 1), 0, 1);
@@ -817,7 +812,8 @@ extern "C" int mlops_fbla_item_access(const mlops_fbla_items *passes, int npasse
         put(MLOPS_FBLA_ARG_SCRATCH, 0, o_part + (long long)row_m * d.ctas * (2 + D) * 4, (2 + D) * 4, (2 + D) * 4, d.ctas);
         put(MLOPS_FBLA_ARG_SCRATCH, 0, o_dpart + (long long)row_m * d.rctas * (1 + D) * 4, (1 + D) * 4, (1 + D) * 4, d.rctas);
         put(MLOPS_FBLA_ARG_SCRATCH, 0, o_row + (long long)row_m * 4, 4, 0, 1);
-        put(MLOPS_FBLA_ARG_OUT, 1, (long long)row_m * row + (x % (D / 16)) * 32, 32, 0, 1);
+        // (16 channels a slice, those past the head's hd are not stored)
+        put(MLOPS_FBLA_ARG_OUT, 1, (long long)row_m * row + (x % (D / 16)) * 32, std::min<long long>(32, row - (long long)(x % (D / 16)) * 32), 0, 1);
         break;
       }
       default:

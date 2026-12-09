@@ -74,11 +74,22 @@ out/test_items: out/native/test_items.o out/native/libmlops_attention.a
 	$(NVCC) $(NATIVE_FLAGS) -o $@ $^ -lnvrtc -lcuda
 out/bench_fbla: out/native/bench_fbla.o out/native/libmlops_attention.a
 	$(NVCC) $(NATIVE_FLAGS) -o $@ $^ -lnvidia-ml
-test-bin: out/test_fbla out/test_items
+# the items test of every other dimension of DIMS (its plans and executor entries are those of that build, -DMLOPS_FBLA_D)
+ITEMDIMS := $(filter-out 128,$(DIMS))
+define ITEMS_TEST  # $(1) = dimension
+out/native/test_items_d$(1).o: fbla/tests/test_items.cu $(HDRS) | out/native
+	$(NVCC) $(NATIVE_FLAGS) -DMLOPS_FBLA_D=$(1) -DFBLA_ROOT='"$(CURDIR)"' -DFBLA_CUDA_INCLUDE='"$(CUDA_HOME)/include"' -c -o $$@ $$<
+out/test_items_d$(1): out/native/test_items_d$(1).o out/native/libmlops_attention.a
+	$(NVCC) $(NATIVE_FLAGS) -o $$@ $$^ -lnvrtc -lcuda
+run-test_items_d$(1): out/test_items_d$(1)
+	$(RUN) ./out/test_items_d$(1)
+endef
+$(foreach d,$(ITEMDIMS),$(eval $(call ITEMS_TEST,$(d))))
+test-bin: out/test_fbla out/test_items $(foreach d,$(ITEMDIMS),out/test_items_d$(d))
 bench-bin: out/bench_fbla
 # both formats against a float64 model; GQA 1/2/4, capacity, 384 .. 256K tokens (GPU $(GPU)); the two programs run together, each one's report printed whole
 MAKEFLAGS += -Otarget
-test: run-test_fbla run-test_items
+test: run-test_fbla run-test_items $(foreach d,$(ITEMDIMS),run-test_items_d$(d))
 run-test_fbla: out/test_fbla
 	$(RUN) ./out/test_fbla
 run-test_items: out/test_items
@@ -110,4 +121,4 @@ clean:
 	rm -rf out
 
 FORCE:
-.PHONY: FORCE all lib test-bin bench-bin test run-test_fbla run-test_items bench install clean
+.PHONY: FORCE all lib test-bin bench-bin test run-test_fbla run-test_items $(foreach d,$(ITEMDIMS),run-test_items_d$(d)) bench install clean

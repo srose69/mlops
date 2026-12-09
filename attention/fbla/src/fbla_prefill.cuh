@@ -1020,23 +1020,25 @@ bool finish_item_of(int heads, const PrefillArgs &a, mlops_fbla_items &p) {
 }
 int tc_item_of(const PrefillArgs &a, int nblk, int groups, const uint8_t *tiles, size_t hstep, size_t gstep, mlops_fbla_items &tc,
                mlops_fbla_items &merge) {
-#ifdef MLOPS_FBLA_WIDE_TC
-  (void)a; (void)nblk; (void)groups; (void)tiles; (void)hstep; (void)gstep; (void)tc; (void)merge;
-  return -1;  // (the executor's items of the tensor-core pass are those of 128 channels)
-}
-#else
   const int heads = a.batch * a.q_heads, smem = prefill_tc_smem();
+#ifdef MLOPS_FBLA_WIDE_TC
+  const int xb = 2 * nblk;  // (CTAs of 64 rows)
+  const char *entry = "mlops_fbla_detail::tc::prefill_tc_pair_item<%d, mlops_fbla::Pos>";
+#else
+  const int xb = nblk;
+  const char *entry = "mlops_fbla_detail::tc::prefill_tc_item<%d, mlops_fbla::Pos>";
+#endif
   static thread_local int sms[16];
   int dev = 0;
   cudaGetDevice(&dev);
   if (!sms[dev]) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-  const int nsplit = tc_split_count(nblk, heads, groups, sms[dev]);
+  const int nsplit = tc_split_count(xb, heads, groups, sms[dev]);
   const TcSplitLayout layout = TcSplitLayout::make(heads, a.count, nsplit);
   auto one = [&](auto gqa) {
     using K = decltype(gqa);
     char e[80];
-    snprintf(e, sizeof e, "mlops_fbla_detail::tc::prefill_tc_item<%d, mlops_fbla::Pos>", K::value);
-    if (!item_of(tc::prefill_tc_kernel<K::value>, MLOPS_FBLA_ITEM_TC, nblk, heads, nsplit, tc::THREADS, smem, e, a, tc))
+    snprintf(e, sizeof e, entry, K::value);
+    if (!item_of(MLOPS_FBLA_TC_KERNEL(K::value), MLOPS_FBLA_ITEM_TC, xb, heads, nsplit, tc::THREADS, smem, e, a, tc))
       return false;
     tc.geom[3] = (long long)tiles;
     tc.geom[4] = (long long)hstep;
@@ -1067,7 +1069,6 @@ int tc_item_of(const PrefillArgs &a, int nblk, int groups, const uint8_t *tiles,
   merge.geom[5] = nsplit;
   return ok ? nsplit : -1;
 }
-#endif
 #endif  // MLOPS_FBLA_DEFINE_SHARED
 
 // (host) mlops_fbla_prefill_at / mlops_fbla_append_at as the executor's items, the launches' grids from the chunk's
@@ -1076,7 +1077,7 @@ template <int CB, int FB>
 inline int prefill_at_passes(const PrefillArgs &a, bool append, mlops_fbla_items *p, int max) {
   const int heads = a.batch * a.kv_heads;
   const PrefillGrid grid = PrefillGrid::from_ceiling(a.count);
-  const bool tc_items = prefill_tc_device() && H == 1;  // (the items of the tensor-core passes: 128 channels)
+  const bool tc_items = prefill_tc_device();
   const int n = a.q && tc_items ? 5 : a.q ? 3 : 2;
   if (max < n) return -1;
   char e[96];

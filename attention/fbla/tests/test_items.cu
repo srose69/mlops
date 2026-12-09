@@ -29,7 +29,11 @@
 #define RTC(x) CHECK((x) == NVRTC_SUCCESS)
 
 namespace {
-constexpr int D = MLOPS_FBLA_HEAD_DIM, G = MLOPS_FBLA_GROUP, ARGS = MLOPS_FBLA_ARG_PART_O + 1;
+// DB: the dimension of the build the plans are for (-DMLOPS_FBLA_D; the executor's entries are those of it); hdim(): the head dimension of the caller's rows (a multiple of
+// 8 up to DB, at most 128 below it), set by main for each batch of cases
+constexpr int DB = MLOPS_FBLA_D, G = MLOPS_FBLA_GROUP, ARGS = MLOPS_FBLA_ARG_PART_O + 1, HB = DB / 128;
+int HD = 0;
+int hdim() { return HD ? HD : DB; }
 using Bytes = std::vector<unsigned char>;
 struct Buffer {
   void *p = nullptr;
@@ -179,12 +183,12 @@ extern "C" __global__ void run(const void *args, const long long *g, int first, 
     }
     __syncthreads();
 )cuda" + call + "    __syncthreads();\n  }\n}\n";
-  const std::string arch = "--gpu-architecture=compute_" + std::to_string(p.arch);
+  const std::string arch = "--gpu-architecture=compute_" + std::to_string(p.arch), dim = "--define-macro=MLOPS_FBLA_D=" + std::to_string(DB);
   const char *opts[] = {arch.c_str(), "--std=c++17", "--device-as-default-execution-space",
     "--include-path=" FBLA_ROOT "/include", "--include-path=" FBLA_ROOT "/fbla/src",
     "--include-path=" FBLA_ROOT "/../positional/include", "--include-path=" FBLA_ROOT "/../positional/rope/src",
     "--include-path=" FBLA_CUDA_INCLUDE, "--include-path=" FBLA_CUDA_INCLUDE "/cccl",
-    readonly_control ? "--define-macro=FBLA_TEST_READONLY=1" : "--define-macro=FBLA_TEST_COHERENT=1"};
+    readonly_control ? "--define-macro=FBLA_TEST_READONLY=1" : "--define-macro=FBLA_TEST_COHERENT=1", dim.c_str()};
   nvrtcProgram prog;
   RTC(nvrtcCreateProgram(&prog, src.c_str(), "items_executor.cu", 0, nullptr, nullptr));
   const auto status = nvrtcCompileProgram(prog, sizeof opts / sizeof *opts, opts);
@@ -228,20 +232,20 @@ struct State {
     const size_t hs = c.head_stride ? c.head_stride : groups, gs = c.group_stride ? c.group_stride : 1;
     const size_t units = (heads - 1) * hs + (groups - 1) * gs + 1;
     const int cb = c.format == MLOPS_FBLA_3P3 ? 3 : 4, fb = 6 - cb;
-    add(MLOPS_FBLA_ARG_COARSE, units * 8 * cb * 512); add(MLOPS_FBLA_ARG_FINE, units * 8 * fb * 512);
-    add(MLOPS_FBLA_ARG_META, units * 1024);
+    add(MLOPS_FBLA_ARG_COARSE, units * 8 * HB * cb * 512); add(MLOPS_FBLA_ARG_FINE, units * 8 * HB * fb * 512);
+    add(MLOPS_FBLA_ARG_META, units * 1024 * HB);
     mlops_fbla_sizes sizes;  // the library's account of the same allocations
     CHECK(mlops_fbla_cache_sizes(&c, &sizes) == 1);
-    CHECK(sizes.coarse == get(MLOPS_FBLA_ARG_COARSE).size && sizes.fine == get(MLOPS_FBLA_ARG_FINE).size && sizes.meta == units * 1024);
-    CHECK(sizes.exact == heads * G * D * 2 && sizes.images == (mlops_fbla_images_bytes(&c) ? units * mlops_fbla_detail::IMAGE_SLOT : 0));
-    for (int i : {MLOPS_FBLA_ARG_SINK_K, MLOPS_FBLA_ARG_SINK_V, MLOPS_FBLA_ARG_OPEN_K, MLOPS_FBLA_ARG_OPEN_V}) add(i, heads * G * D * 2);
+    CHECK(sizes.coarse == get(MLOPS_FBLA_ARG_COARSE).size && sizes.fine == get(MLOPS_FBLA_ARG_FINE).size && sizes.meta == units * 1024 * HB);
+    CHECK(sizes.exact == heads * G * DB * 2 && sizes.images == (mlops_fbla_images_bytes(&c) ? units * mlops_fbla_detail::IMAGE_SLOT : 0));
+    for (int i : {MLOPS_FBLA_ARG_SINK_K, MLOPS_FBLA_ARG_SINK_V, MLOPS_FBLA_ARG_OPEN_K, MLOPS_FBLA_ARG_OPEN_V}) add(i, heads * G * DB * 2);
     if (mlops_fbla_images_bytes(&c)) add(MLOPS_FBLA_ARG_IMAGES, units * mlops_fbla_detail::IMAGE_SLOT);
     cache = {get(MLOPS_FBLA_ARG_COARSE).as<uint8_t>(), get(MLOPS_FBLA_ARG_FINE).as<uint8_t>(), get(MLOPS_FBLA_ARG_META).as<uint16_t>(),
       get(MLOPS_FBLA_ARG_SINK_K).as<uint16_t>(), get(MLOPS_FBLA_ARG_SINK_V).as<uint16_t>(),
       get(MLOPS_FBLA_ARG_OPEN_K).as<uint16_t>(), get(MLOPS_FBLA_ARG_OPEN_V).as<uint16_t>(),
       buffers[MLOPS_FBLA_ARG_IMAGES] ? get(MLOPS_FBLA_ARG_IMAGES).as<uint8_t>() : nullptr};
-    for (int i : {MLOPS_FBLA_ARG_Q, MLOPS_FBLA_ARG_OUT}) add(i, (size_t)c.batch * c.q_heads * ceiling * D * 2);
-    for (int i : {MLOPS_FBLA_ARG_K, MLOPS_FBLA_ARG_V}) add(i, heads * ceiling * D * 2);
+    for (int i : {MLOPS_FBLA_ARG_Q, MLOPS_FBLA_ARG_OUT}) add(i, (size_t)c.batch * c.q_heads * ceiling * hdim() * 2);
+    for (int i : {MLOPS_FBLA_ARG_K, MLOPS_FBLA_ARG_V}) add(i, heads * ceiling * hdim() * 2);
     add(MLOPS_FBLA_ARG_LENGTH, 4 * (size_t)c.batch); add(MLOPS_FBLA_ARG_COUNT, 4);
     auto cap = c; cap.tokens = c.capacity;
     add(MLOPS_FBLA_ARG_SCRATCH, mlops_fbla_decode_scratch_bytes(&cap));
@@ -406,6 +410,7 @@ void run(Operation op, int cb, int batch, int qg, int start, int count, int ceil
          int per_head = 0, bool rows = false) {
   const int capacity = start + ceiling + 173, heads = batch * kh;
   mlops_fbla_config cfg{batch, kh * qg, kh, 0, 0.f, 0.f, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, capacity, 0, 0};
+  cfg.head_dim = hdim();
   if (strided) { cfg.head_stride = 1; cfg.group_stride = heads + 1; }
   cfg.length_stride = rows;
   State ref(cfg, ceiling), test(cfg, ceiling);
@@ -413,7 +418,7 @@ void run(Operation op, int cb, int batch, int qg, int start, int count, int ceil
     s->add(MLOPS_FBLA_ARG_SCRATCH, mlops_fbla_detail::decode_scratch_bytes(&cfg, per_head));
   // The prompt attends so that a TC continuation has valid images of its older closed groups.
   if (start) {
-    Buffer k((size_t)heads * start * D * 2), v(k.size), q((size_t)batch * cfg.q_heads * start * D * 2), out(q.size);
+    Buffer k((size_t)heads * start * hdim() * 2), v(k.size), q((size_t)batch * cfg.q_heads * start * hdim() * 2), out(q.size);
     random_bf16(k); random_bf16(v); random_bf16(q);
     CHECK(mlops_fbla_prefill(&cfg, start, q.as<uint16_t>(), k.as<uint16_t>(), v.as<uint16_t>(), &ref.cache, out.as<uint16_t>(), 0) == 0);
   }
@@ -426,20 +431,20 @@ void run(Operation op, int cb, int batch, int qg, int start, int count, int ceil
   mlops_fbla_token tokens[2]{};
   if (op == Qkv || op == QkvChunk) {
     for (State *s : {&ref, &test}) {
-      const size_t stride = (size_t)kh * (qg + 2) * D + 16;
+      const size_t stride = (size_t)kh * (qg + 2) * hdim() + 16;
       for (int i : {MLOPS_FBLA_ARG_TQ, MLOPS_FBLA_ARG_TK, MLOPS_FBLA_ARG_TV}) s->add(i, (op == QkvChunk ? ceiling : batch) * stride * 2);
-      for (int i : {MLOPS_FBLA_ARG_TQN, MLOPS_FBLA_ARG_TKN}) if (norm) s->add(i, D * 2);
-      s->add(MLOPS_FBLA_ARG_TFREQ, D / 2 * sizeof(mlops_rope_detail::Freq));
-      s->add(MLOPS_FBLA_ARG_TQ_OUT, (size_t)batch * cfg.q_heads * D * 2);
+      for (int i : {MLOPS_FBLA_ARG_TQN, MLOPS_FBLA_ARG_TKN}) if (norm) s->add(i, hdim() * 2);
+      s->add(MLOPS_FBLA_ARG_TFREQ, hdim() / 2 * sizeof(mlops_rope_detail::Freq));
+      s->add(MLOPS_FBLA_ARG_TQ_OUT, (size_t)batch * cfg.q_heads * hdim() * 2);
       tokens[s == &test] = {s->get(MLOPS_FBLA_ARG_TQ).as<uint16_t>(), s->get(MLOPS_FBLA_ARG_TK).as<uint16_t>(),
-        s->get(MLOPS_FBLA_ARG_TV).as<uint16_t>(), (int64_t)stride, (qg + 2LL) * D, (qg + 2LL) * D,
+        s->get(MLOPS_FBLA_ARG_TV).as<uint16_t>(), (int64_t)stride, (qg + 2LL) * hdim(), (qg + 2LL) * hdim(),
         norm ? s->get(MLOPS_FBLA_ARG_TQN).as<uint16_t>() : nullptr, norm ? s->get(MLOPS_FBLA_ARG_TKN).as<uint16_t>() : nullptr,
         1e-6f, s->get(MLOPS_FBLA_ARG_TFREQ).as<float>(), 1.f, s->get(MLOPS_FBLA_ARG_TQ_OUT).as<uint16_t>()};
     }
     for (int i : {MLOPS_FBLA_ARG_TQ, MLOPS_FBLA_ARG_TK, MLOPS_FBLA_ARG_TV, MLOPS_FBLA_ARG_TQN, MLOPS_FBLA_ARG_TKN})
       if (ref.buffers[i]) random_bf16(ref.get(i));
-    std::vector<mlops_rope_detail::Freq> freq(D / 2);
-    for (int i = 0; i < D / 2; ++i) freq[i] = {0.01f / (i + 1), 1e-10f, 0.03f / (i + 1), 1e-11f};
+    std::vector<mlops_rope_detail::Freq> freq(hdim() / 2);
+    for (int i = 0; i < hdim() / 2; ++i) freq[i] = {0.01f / (i + 1), 1e-10f, 0.03f / (i + 1), 1e-11f};
     ref.get(MLOPS_FBLA_ARG_TFREQ).set(freq.data(), ref.get(MLOPS_FBLA_ARG_TFREQ).size);
   }
   test.copy_from(ref);
@@ -546,6 +551,13 @@ int main(int argc, char **argv) {
   cudaDeviceProp prop{}; CUDA(cudaGetDeviceProperties(&prop, device));
   printf("device: %s; sm_%d%d; %d SMs; %zu MiB VRAM\n", prop.name, prop.major, prop.minor,
          prop.multiProcessorCount, prop.totalGlobalMem >> 20); fflush(stdout);
+  // the heads: the build's dimension, then the smaller ones it holds (a batch of cases for each)
+  std::vector<int> hds = {DB};
+  if (DB == 128) hds.insert(hds.end(), {96, 64, 16});
+  else hds.insert(hds.end(), {192, 136});
+  for (const int hd : hds) {
+  HD = hd;
+  printf("head dimension %d (build %d)\n", hd, DB); fflush(stdout);
   std::vector<std::function<void()>> jobs;
   const auto add = [&](std::function<void()> fn) { jobs.push_back(std::move(fn)); };
   for (int cb : {3, 4}) {
@@ -601,6 +613,7 @@ int main(int argc, char **argv) {
   for (size_t t = 0; t < threads; ++t) pool.emplace_back(worker);
   for (std::thread &t : pool) t.join();
   for (const std::string &r : reports) fputs(r.c_str(), stdout);
+  }
   for (auto &p : programs) DRIVER(cuModuleUnload(p.second.get().module));
   if (readonly_control) {
     puts("READONLY CONTROL INCONCLUSIVE: no stale read observed on this run; readonly loads have no coherence guarantee.");

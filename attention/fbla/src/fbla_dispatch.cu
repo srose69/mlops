@@ -183,7 +183,6 @@ extern "C" int mlops_fbla_prefill_at_items(const mlops_fbla_config *cfg, const i
   const int i = index_of(cfg->head_dim);
   if (i < 0) return -1;
   const int n = mlops_fbla_prefill_at_items_table[i](cfg, length, count, max_count, q, k, v, cache, output, passes, max);
-  for (int j = 0; j < n && j < max; ++j) passes[j].head_dim = dims[i];
   return n;
 }
 
@@ -192,7 +191,6 @@ extern "C" int mlops_fbla_append_at_items(const mlops_fbla_config *cfg, const in
   const int i = index_of(cfg->head_dim);
   if (i < 0) return -1;
   const int n = mlops_fbla_append_at_items_table[i](cfg, length, k, v, cache, passes, max);
-  for (int j = 0; j < n && j < max; ++j) passes[j].head_dim = dims[i];
   return n;
 }
 
@@ -201,7 +199,6 @@ extern "C" int mlops_fbla_decode_at_items(const mlops_fbla_config *cfg, const in
   const int i = index_of(cfg->head_dim);
   if (i < 0) return -1;
   const int n = mlops_fbla_decode_at_items_table[i](cfg, length, q, cache, output, scratch, scratch_bytes, per_head, passes, max);
-  for (int j = 0; j < n && j < max; ++j) passes[j].head_dim = dims[i];
   return n;
 }
 
@@ -210,7 +207,6 @@ extern "C" int mlops_fbla_qkv_at_items(const mlops_fbla_config *cfg, const int *
   const int i = index_of(cfg->head_dim);
   if (i < 0) return -1;
   const int n = mlops_fbla_qkv_at_items_table[i](cfg, length, token, cache, passes, max);
-  for (int j = 0; j < n && j < max; ++j) passes[j].head_dim = dims[i];
   return n;
 }
 
@@ -219,7 +215,6 @@ extern "C" int mlops_fbla_qkv_prefill_at_items(const mlops_fbla_config *cfg, con
   const int i = index_of(cfg->head_dim);
   if (i < 0) return -1;
   const int n = mlops_fbla_qkv_prefill_at_items_table[i](cfg, length, count, max_count, token, q_out, k_out, v_out, passes, max);
-  for (int j = 0; j < n && j < max; ++j) passes[j].head_dim = dims[i];
   return n;
 }
 

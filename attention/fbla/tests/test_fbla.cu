@@ -1,3 +1,4 @@
+#include <chrono>
 // SPDX-License-Identifier: AGPL-3.0-only WITH AdditionRef-Linking-Attribution-Exception
 // Copyright (C) 2026 srose69. mlops; see NOTICE, LICENSE and LICENSE-EXCEPTION (additional terms).
 // mlops_fbla_decode against a float64 host model of the format's definition (include/mlops_fbla.h): per group q-hat = rint(z * fl(127 / max|z|)), z = q * step_K exact, sq = max|z| *
@@ -1079,9 +1080,8 @@ static int run_qkv_chunk(int QH, int KH, int n0, int count, int max_count, bool 
   // the items describe the same pass: ranges that cover what it wrote, inside their arguments
   mlops_fbla_items pass[2];
   const int np = mlops_fbla_qkv_prefill_at_items(&cfg, len, cnt, max_count, &tok, dq, dk, dv, pass, 2);
-  // (the items are for the build's head dimension: a smaller head is refused)
-  long bad_ranges = hdim() == DT ? np != 1 : np != -1;
-  for (int it = 0; hdim() == DT && np == 1 && it < pass[0].items; ++it) {
+  long bad_ranges = np != 1;
+  for (int it = 0; np == 1 && it < pass[0].items; ++it) {
     mlops_fbla_item_range rg[16];
     const int nr = mlops_fbla_item_access(pass, 1, 0, it, rg, 16);
     bad_ranges += nr <= 0 || nr > 16;
@@ -1431,14 +1431,17 @@ int main() {
   }
   std::vector<std::string> reports(jobs.size());
   std::vector<int> failed(jobs.size(), 0);
+  std::vector<double> secs(jobs.size(), 0.0);
   std::atomic<size_t> next{0};
   const auto worker = [&] {
     CK(cudaFree(nullptr));
     for (size_t i; (i = next++) < jobs.size();) {
       report_sink = &reports[i];
+      const auto t0 = std::chrono::steady_clock::now();
       gpu_lock.lock_shared();
       failed[i] = jobs[i]();
       gpu_lock.unlock_shared();
+      secs[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       report_sink = nullptr;
     }
   };
@@ -1450,6 +1453,16 @@ int main() {
   for (size_t i = 0; i < jobs.size(); ++i) {
     fputs(reports[i].c_str(), stdout);
     f += failed[i];
+  }
+  if (getenv("MLOPS_TEST_TIMES")) {  // the slowest jobs: where the wall time goes
+    std::vector<size_t> order(jobs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return secs[a] > secs[b]; });
+    double total = 0;
+    for (double x : secs) total += x;
+    fprintf(stderr, "jobs %zu, %.1f s of work\n", jobs.size(), total);
+    for (size_t k = 0; k < 10 && k < order.size(); ++k)
+      fprintf(stderr, "%7.1f s  %.*s", secs[order[k]], (int)reports[order[k]].find('\n') + 1, reports[order[k]].c_str());
   }
   printf(f ? "\n%d FAILED\n" : "\nall passed\n", f);
   return f != 0;
