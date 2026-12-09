@@ -630,6 +630,91 @@ __device__ __forceinline__ void exact_scores_w(float (&s)[8][4], const uint4 *qv
     });
   });
 }
+
+// ---- pairs of warps (prefill_tc_pair_item) ---------------------------------------------------------------------------
+// q stays in registers (q[hh][r][c]: row g + 8 r, channels 8 c + 2 t, + 1 of half hh): the pair's QK is half the accumulators of a warp alone. As the
+// quant_p1w / quant_p2w, the words from the registers.
+template <int HH, int KS, class Pos, bool Shared>
+__device__ __forceinline__ void quant_p1r(const uint32_t (&q)[H][2][16], const uint8_t *(&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
+  km[HH] += zk;
+  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16),
+              bw = meta128<Pos, Shared>(km[HH] + 192 * KS + 32);
+  const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}, b[4] = {bw.x, bw.y, bw.z, bw.w};
+  unroll<2>([&](auto r) {
+    float az[8];
+    unroll<4>([&](auto j) {
+      unroll<2>([&](auto e) {
+        const float qv = q_half(q[HH][r][4 * KS + decltype(j)::value], e, zk);
+        az[2 * j + e] = fabsf(qv * __uint_as_float(st[2 * j + e]));
+        qp[r][e] = fmaf(qv, bf16_half(b[j], e), qp[r][e]);
+      });
+    });
+    am[r] = fmaxf(am[r], fmaxf(fmaxf(fmaxf(az[0], az[1]), fmaxf(az[2], az[3])), fmaxf(fmaxf(az[4], az[5]), fmaxf(az[6], az[7]))));
+  });
+  zk = zero_of(__float_as_uint(am[0]) | __float_as_uint(am[1]) | __float_as_uint(qp[0][0]) | __float_as_uint(qp[0][1]) |
+               __float_as_uint(qp[1][0]) | __float_as_uint(qp[1][1]));
+}
+template <int HH, int KS, class Pos, bool Shared>
+__device__ __forceinline__ void quant_p2r(const uint32_t (&q)[H][2][16], const uint8_t *(&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
+  km[HH] += zk;
+  const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16);
+  const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+  unroll<2>([&](auto h) {
+    unroll<2>([&](auto r) {
+      uint32_t bq[4];
+      unroll<4>([&](auto x) {
+        constexpr int J = 2 * decltype(h)::value + decltype(x)::value / 2, E = decltype(x)::value % 2;
+        const float z = q_half(q[HH][r][4 * KS + J], E, zk) * __uint_as_float(st[2 * J + E]);
+        bq[x] = __float_as_uint(fmaf(z, rq[r], MAGICF));  // low byte = rint(z r)
+      });
+      qa[2 * h + r] = prmt(prmt(bq[0], bq[1], 0x0040u), prmt(bq[2], bq[3], 0x0040u), 0x5410u);
+    });
+  });
+  zk = zero_of(qa[0] | qa[1] | qa[2] | qa[3]);
+}
+template <class Pos, bool Shared>
+__device__ __forceinline__ void quantize_r(const uint32_t (&q)[H][2][16], const uint8_t *const (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
+                                           float (&sq)[2], float (&qb)[2]) {
+  const uint8_t *km[H];
+  unroll<H>([&](auto hh) { km[hh] = km0[hh]; });
+  float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
+  int zk = 0;
+  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, km, zk, am, qp); }); });
+  quant_scale(zk, sl, am, qp, rq, sq, qb);
+  unroll<H>([&](auto hh) {
+    unroll<4>([&](auto ks) { quant_p2r<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(q, km, zk, rq, qa[hh][ks]); });
+  });
+}
+// The P words of a warp's 64 tokens (the n-tiles of its token half): pa[q][2 h + r] = PV block 2 half + q's A fragment word (see p_words128)
+__device__ __forceinline__ void p_words64(const uint32_t (&acc)[8][4], const float (&sq)[2], const float (&nb)[2], uint32_t (&pa)[2][4]) {
+  unroll<2>([&](auto qq) {
+    unroll<2>([&](auto hh) {
+      unroll<2>([&](auto rr) {
+        constexpr int Q = decltype(qq)::value, HF = decltype(hh)::value, R = decltype(rr)::value;
+        pa[Q][2 * HF + R] = p_word<Q, HF, R>(acc, sq[R], nb[R]);
+      });
+    });
+  });
+}
+// The BF16 blocks' scores over the head, q from the registers
+__device__ __forceinline__ void exact_scores_r(float (&s)[8][4], const uint32_t (&q)[H][2][16], uint32_t kx, int lane) {
+  const int rm = lane & 7, mi = lane >> 3;
+  const uint32_t lo = bf_off(8 * (mi >> 1) + rm, mi & 1);
+  unroll<8>([&](auto j) { unroll<4>([&](auto e) { s[j][e] = 0.f; }); });
+  unroll<H>([&](auto hh) {
+    unroll<8>([&](auto kk) {
+      constexpr int HH = decltype(hh)::value, KK = decltype(kk)::value;
+      const uint32_t a[4] = {q[HH][0][2 * KK], q[HH][1][2 * KK], q[HH][0][2 * KK + 1], q[HH][1][2 * KK + 1]};
+      unroll<4>([&](auto np) {
+        constexpr int NP = decltype(np)::value;
+        uint32_t b[4];
+        ldsm_x4<4096 * NP>(b, kx + KT * HH + (lo ^ (32 * KK)));
+        mma_bf16(s[2 * NP], a, b[0], b[1]);
+        mma_bf16(s[2 * NP + 1], a, b[2], b[3]);
+      });
+    });
+  });
+}
 #endif  // MLOPS_FBLA_TC80
 #endif  // MLOPS_FBLA_TC75
 

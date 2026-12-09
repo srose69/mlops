@@ -863,7 +863,11 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
     ready[dev] = true;
   }
   const int heads = a.batch * a.q_heads;
+#ifdef MLOPS_FBLA_WIDE_TC
+  const int nsplit = tc_split_count(2 * nblk, heads, groups, sms);  // (CTAs of 64 rows)
+#else
   const int nsplit = tc_split_count(nblk, heads, groups, sms);
+#endif
   const TcSplitLayout layout = TcSplitLayout::make(heads, a.count, nsplit);
   StreamWorkspace workspace(stream);
 #ifdef MLOPS_FBLA_WIDE_TC
@@ -875,10 +879,10 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
   }
   float2 *part_ml = workspace.get<float2>();
   float *part_o = workspace.get<float>(layout.output_offset);
-  // q by lane first, then the attention (a head of H halves: H CTAs a q head, one per output half; blockIdx.y = q head H + half)
+  // q by lane first, then the attention (a head of H halves: CTAs of 4 pairs of warps, 64 rows)
   const uint4 *qpack = workspace.get<uint4>(qoff);
   tc::q_pack_kernel<><<<dim3((tc::qpack_blocks(a.count) + 7) / 8, heads * H), 256, 0, stream>>>(a, workspace.get<uint4>(qoff));
-  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads * H, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o, qpack);
+  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(2 * nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o, qpack);
 #else
   if (nsplit > 1) {
     const cudaError_t e = workspace.allocate(layout.bytes);
