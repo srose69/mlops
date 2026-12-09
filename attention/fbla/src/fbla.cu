@@ -59,9 +59,22 @@ Geometry geometry(const mlops_fbla_config *c, int per_head = 0) {
   g.bytes = g.items + up256(heads * g.nslices * SLICE * sizeof(int));
   return g;
 }
-// both strides given (positive) or neither
-bool valid_strides(const mlops_fbla_config *c) {
-  return (c->head_stride == 0 && c->group_stride == 0) || (c->head_stride > 0 && c->group_stride > 0);
+// the head dimension of the caller's tensors: this build's (a multiple of 128) or the part of it the caller's rows have, a multiple of 8 in the last 128
+// channels of it (the dispatcher picks the build)
+int head_dim_of(const mlops_fbla_config *c) { return c->head_dim ? c->head_dim : MLOPS_FBLA_D; }
+bool valid_head_dim(const mlops_fbla_config *c) {
+  const int hd = head_dim_of(c);
+  return hd % 8 == 0 && hd > MLOPS_FBLA_D - 128 && hd <= MLOPS_FBLA_D;
+}
+// the work items describe the head of the build's dimension (their ranges and entries are those of its rows)
+bool items_dim(const mlops_fbla_config *c) {
+  if (c && head_dim_of(c) == MLOPS_FBLA_D) return true;
+  fail(MLOPS_FBLA_INVALID_VALUE, "the work items are for the head dimension of the build (%d)", MLOPS_FBLA_D);
+  return false;
+}
+// both strides given (positive) or neither, and a head dimension this build has
+bool valid_layout(const mlops_fbla_config *c) {
+  return ((c->head_stride == 0 && c->group_stride == 0) || (c->head_stride > 0 && c->group_stride > 0)) && valid_head_dim(c);
 }
 // the output layout: both strides given (positive, whole 16-byte rows, one batch) or neither
 bool valid_out_layout(const mlops_fbla_config *c) {
@@ -70,11 +83,11 @@ bool valid_out_layout(const mlops_fbla_config *c) {
          c->out_token_stride % 8 == 0 && c->batch == 1;
 }
 void set_out_layout(const mlops_fbla_config *c, int count, mlops_fbla_detail::PrefillArgs &a) {
-  a.out_hs = c->out_head_stride ? c->out_head_stride : (int64_t)count * MLOPS_FBLA_D;
-  a.out_ts = c->out_token_stride ? (int)c->out_token_stride : MLOPS_FBLA_D;
+  a.out_hs = c->out_head_stride ? c->out_head_stride : (int64_t)count * head_dim_of(c);
+  a.out_ts = c->out_token_stride ? (int)c->out_token_stride : head_dim_of(c);
 }
 bool valid_shape(const mlops_fbla_config *c) {
-  if (!c || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->tokens <= 0 || !valid_strides(c)) return false;
+  if (!c || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->tokens <= 0 || !valid_layout(c)) return false;
   if (c->q_heads % c->kv_heads) return false;
   if (c->capacity != 0 && c->capacity < c->tokens) return false;
   return c->tokens <= MAX_SLICES * SLICE * MLOPS_FBLA_SUBBLOCK;
@@ -127,8 +140,9 @@ mlops_fbla_status prepare_decode(const char *fn, const mlops_fbla_config *c, boo
   a.nblocks = g.nblocks; a.nslices = g.nslices;
   a.hs = c->head_stride ? c->head_stride : c->capacity ? (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP : g.groups;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)head_dim_of(c)) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
+  a.hd = head_dim_of(c);
   const float tau = c->tau != 0.f ? c->tau : c->format == MLOPS_FBLA_3P3 ? 3e-4f : 1e-3f;
   a.log2_tau = log2f(tau);
   const int r = c->q_heads / c->kv_heads;
@@ -192,7 +206,7 @@ extern "C" mlops_fbla_status mlops_fbla_decode_at(const mlops_fbla_config *c, co
 
 namespace {
 bool valid_prefill(const mlops_fbla_config *c, int count) {
-  if (!c || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->tokens < 0 || count <= 0 || !valid_strides(c)) return false;
+  if (!c || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->tokens < 0 || count <= 0 || !valid_layout(c)) return false;
   if (c->q_heads % c->kv_heads) return false;
   const long long n1 = (long long)c->tokens + count;
   return (c->capacity == 0 || c->capacity >= n1) && n1 <= MAX_SLICES * SLICE * MLOPS_FBLA_SUBBLOCK;
@@ -230,8 +244,9 @@ extern "C" mlops_fbla_status mlops_fbla_prefill(const mlops_fbla_config *c, int 
   const int capacity = c->capacity ? c->capacity : c->tokens + count;
   a.hs = c->head_stride ? c->head_stride : (capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)head_dim_of(c)) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
+  a.hd = head_dim_of(c);
   const cudaError_t e = c->format == MLOPS_FBLA_3P3 ? mlops_fbla_detail::launch_prefill<3, 3>(a, stream)
                                                      : mlops_fbla_detail::launch_prefill<4, 2>(a, stream);
   if (e != cudaSuccess) return fail(MLOPS_FBLA_CUDA_ERROR, "mlops_fbla_prefill: %s", cudaGetErrorString(e));
@@ -247,7 +262,7 @@ mlops_fbla_status prefill_at_args(const char *fn, const mlops_fbla_config *c, co
   if (!c || !length || !cache || !k || !v || (dcount && !length)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: null argument", fn);
   if (q && !out) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: q needs output", fn);
   if (c->batch <= 0 || c->kv_heads <= 0 || c->q_heads <= 0 || c->q_heads % c->kv_heads || c->tokens < 0 || c->capacity <= 0 ||
-      (long long)c->tokens + max_count > c->capacity || max_count <= 0 || c->capacity > (1 << 26) || !valid_strides(c))
+      (long long)c->tokens + max_count > c->capacity || max_count <= 0 || c->capacity > (1 << 26) || !valid_layout(c))
     return fail(MLOPS_FBLA_INVALID_VALUE, "%s: batch, heads, max_count and capacity must be positive, tokens >= 0, "
                 "tokens + max_count <= capacity and <= 2^26, q_heads a multiple of kv_heads, strides both 0 or both positive", fn);
   if (c->format != MLOPS_FBLA_3P3 && c->format != MLOPS_FBLA_4P2) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: invalid format", fn);
@@ -276,8 +291,9 @@ mlops_fbla_status prefill_at_args(const char *fn, const mlops_fbla_config *c, co
   set_out_layout(c, max_count, a);
   a.hs = c->head_stride ? c->head_stride : (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
   a.gs = c->group_stride ? c->group_stride : 1;
-  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)MLOPS_FBLA_D) : c->scale;
+  const float scale = c->scale == 0.f ? 1.f / sqrtf((float)head_dim_of(c)) : c->scale;
   a.scale_log2 = scale * 1.4426950408889634f;
+  a.hd = head_dim_of(c);
   return MLOPS_FBLA_OK;
 }
 }  // namespace
@@ -310,7 +326,7 @@ mlops_fbla_status mlops_fbla_detail::qkv_args(const mlops_fbla_config *c, const 
   constexpr const char *fn = "mlops_fbla_qkv_at";
   if (!c || !t || !cache || !t->q || !t->k || !t->v || !t->freq || !t->q_out) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: null argument", fn);
   if (c->batch <= 0 || c->kv_heads <= 0 || c->q_heads <= 0 || c->q_heads % c->kv_heads || c->tokens < 0 || c->capacity <= 0 ||
-      !valid_strides(c))
+      !valid_layout(c))
     return fail(MLOPS_FBLA_INVALID_VALUE, "%s: batch and heads must be positive, q_heads a multiple of kv_heads, tokens >= 0, "
                 "capacity positive, strides both 0 or both positive", fn);
   if (c->format != MLOPS_FBLA_3P3 && c->format != MLOPS_FBLA_4P2) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: invalid format", fn);
@@ -336,7 +352,7 @@ mlops_fbla_status mlops_fbla_detail::qkv_args(const mlops_fbla_config *c, const 
   a.p.c = *cache; a.p.length = length;
   a.p.lstride = c->length_stride;
   a.p.batch = c->batch; a.p.q_heads = c->q_heads; a.p.kv_heads = c->kv_heads; a.p.qg = c->q_heads / c->kv_heads;
-  a.p.n0 = c->tokens; a.p.count = 1;
+  a.p.n0 = c->tokens; a.p.count = 1; a.p.hd = head_dim_of(c);
   a.p.hs = c->head_stride ? c->head_stride : (c->capacity + MLOPS_FBLA_GROUP - 1) / MLOPS_FBLA_GROUP;
   a.p.gs = c->group_stride ? c->group_stride : 1;
   a.q = t->q; a.k = t->k; a.v = t->v;
@@ -369,13 +385,13 @@ mlops_fbla_status qkv_chunk_args(const char *fn, const mlops_fbla_config *c, con
   if (!c || !length || !count || !t || !t->q || !t->k || !t->v || !t->freq || !q_out || !k_out || !v_out)
     return fail(MLOPS_FBLA_INVALID_VALUE, "%s: null argument", fn);
   if (c->batch != 1 || c->kv_heads <= 0 || c->q_heads <= 0 || c->q_heads % c->kv_heads || c->tokens < 0 || max_count <= 0 ||
-      c->capacity <= 0 || (long long)c->tokens + max_count > c->capacity)
+      c->capacity <= 0 || (long long)c->tokens + max_count > c->capacity || !valid_head_dim(c))
     return fail(MLOPS_FBLA_INVALID_VALUE, "%s: batch 1, positive heads (q_heads a multiple of kv_heads), tokens >= 0, max_count > 0, "
                 "tokens + max_count <= capacity", fn);
   if (!t->q_norm != !t->k_norm) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: q_norm and k_norm both or neither", fn);
   if (!(t->eps >= 0.f) || !(t->attention_factor >= 0.f)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: eps and attention_factor nonnegative", fn);
-  if (t->batch_stride < MLOPS_FBLA_D || t->batch_stride % 2 || t->q_group_stride % 2 || t->kv_group_stride % 2 || t->q_group_stride < 0 || t->kv_group_stride < 0)
-    return fail(MLOPS_FBLA_INVALID_VALUE, "%s: the row stride (batch_stride) and the group strides must be even, the row at least 128", fn);
+  if (t->batch_stride < head_dim_of(c) || t->batch_stride % 2 || t->q_group_stride % 2 || t->kv_group_stride % 2 || t->q_group_stride < 0 || t->kv_group_stride < 0)
+    return fail(MLOPS_FBLA_INVALID_VALUE, "%s: the row stride (batch_stride) and the group strides must be even, the row at least head_dim", fn);
   for (const void *p : {(const void *)q_out, (const void *)k_out, (const void *)v_out, (const void *)t->freq})
     if (!aligned(p, 16)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: outputs and freq must be 16-byte aligned", fn);
   for (const void *p : {(const void *)length, (const void *)count, (const void *)t->q, (const void *)t->k, (const void *)t->v,
@@ -383,7 +399,7 @@ mlops_fbla_status qkv_chunk_args(const char *fn, const mlops_fbla_config *c, con
     if (!aligned(p, 4)) return fail(MLOPS_FBLA_INVALID_VALUE, "%s: length, count and the projection's pointers must be 4-byte aligned", fn);
   a = mlops_fbla_detail::QkvChunkArgs{};
   a.length = length; a.dcount = count;
-  a.n0 = c->tokens; a.count = max_count; a.q_heads = c->q_heads; a.kv_heads = c->kv_heads; a.qg = c->q_heads / c->kv_heads;
+  a.n0 = c->tokens; a.count = max_count; a.q_heads = c->q_heads; a.kv_heads = c->kv_heads; a.qg = c->q_heads / c->kv_heads; a.hd = head_dim_of(c);
   a.q = t->q; a.k = t->k; a.v = t->v;
   a.row_stride = t->batch_stride; a.q_group_stride = t->q_group_stride; a.kv_group_stride = t->kv_group_stride;
   a.q_norm = t->q_norm; a.k_norm = t->k_norm; a.eps = t->eps;
@@ -407,7 +423,7 @@ extern "C" mlops_fbla_status mlops_fbla_qkv_prefill_at(const mlops_fbla_config *
 }
 
 extern "C" int mlops_fbla_cache_sizes(const mlops_fbla_config *c, mlops_fbla_sizes *out) {
-  if (!c || !out || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->q_heads % c->kv_heads || !valid_strides(c)) return 0;
+  if (!c || !out || c->batch <= 0 || c->q_heads <= 0 || c->kv_heads <= 0 || c->q_heads % c->kv_heads || !valid_layout(c)) return 0;
   if (c->format != MLOPS_FBLA_3P3 && c->format != MLOPS_FBLA_4P2) return 0;
   const long long tokens = c->capacity ? c->capacity : c->tokens;
   if (tokens <= 0 || (c->capacity && c->capacity < c->tokens)) return 0;
@@ -464,7 +480,7 @@ static_assert(sizeof(mlops_fbla_detail::QkvArgs) <= MLOPS_FBLA_ITEM_ARGS_BYTES, 
 extern "C" int mlops_fbla_prefill_at_items(const mlops_fbla_config *c, const int *length, const int *count, int max_count,
                                            const uint16_t *q, const uint16_t *k, const uint16_t *v,
                                            const mlops_fbla_cache *cache, uint16_t *output, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max)) return -1;
+  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
   mlops_fbla_items p[5]{};
   mlops_fbla_detail::PrefillArgs a{};
   const mlops_fbla_status st = prefill_at_args("mlops_fbla_prefill_at_items", c, length, count, max_count, q, k, v, cache,
@@ -477,7 +493,7 @@ extern "C" int mlops_fbla_prefill_at_items(const mlops_fbla_config *c, const int
 
 extern "C" int mlops_fbla_append_at_items(const mlops_fbla_config *c, const int *length, const uint16_t *k, const uint16_t *v,
                                           const mlops_fbla_cache *cache, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max)) return -1;
+  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
   mlops_fbla_items p[5]{};
   mlops_fbla_detail::PrefillArgs a{};
   const mlops_fbla_status st = prefill_at_args("mlops_fbla_append_at_items", c, length, nullptr, 1, nullptr, k, v, cache,
@@ -491,7 +507,7 @@ extern "C" int mlops_fbla_append_at_items(const mlops_fbla_config *c, const int 
 extern "C" int mlops_fbla_decode_at_items(const mlops_fbla_config *c, const int *length, const uint16_t *q,
                                           const mlops_fbla_cache *cache, uint16_t *output, void *scratch, size_t scratch_bytes,
                                           int per_head, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max)) return -1;
+  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
   if (!length) { fail(MLOPS_FBLA_INVALID_VALUE, "mlops_fbla_decode_at_items: null length"); return -1; }
   mlops_fbla_items p[4]{};
   mlops_fbla_detail::Args a{};
@@ -512,7 +528,7 @@ extern "C" int mlops_fbla_decode_at_items(const mlops_fbla_config *c, const int 
 
 extern "C" int mlops_fbla_qkv_at_items(const mlops_fbla_config *c, const int *length, const mlops_fbla_token *token,
                                        const mlops_fbla_cache *cache, mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max)) return -1;
+  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
   if (!length) { fail(MLOPS_FBLA_INVALID_VALUE, "mlops_fbla_qkv_at_items: null length"); return -1; }
   mlops_fbla_items p[1]{};
   mlops_fbla_detail::QkvArgs a{};
@@ -525,7 +541,7 @@ extern "C" int mlops_fbla_qkv_at_items(const mlops_fbla_config *c, const int *le
 extern "C" int mlops_fbla_qkv_prefill_at_items(const mlops_fbla_config *c, const int *length, const int *count, int max_count,
                                                const mlops_fbla_token *token, uint16_t *q_out, uint16_t *k_out, uint16_t *v_out,
                                                mlops_fbla_items *passes, int max) {
-  if (!valid_plan_output(passes, max)) return -1;
+  if (!valid_plan_output(passes, max) || !items_dim(c)) return -1;
   mlops_fbla_detail::QkvChunkArgs a;
   if (qkv_chunk_args("mlops_fbla_qkv_prefill_at_items", c, length, count, max_count, token, q_out, k_out, v_out, a) != MLOPS_FBLA_OK) return -1;
   mlops_fbla_items p[1]{};

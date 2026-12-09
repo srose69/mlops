@@ -17,11 +17,23 @@ namespace mlops_fbla_detail {
 
 // The BF16 row of the token at position pos of this head: the chunk's input (pos >= n0), the sink (pos < 128),
 // or the group that was open before the chunk.
+// (the rows of the chunk's input have hd channels, those of the sink and the open group DT, the channels past hd 0)
 __device__ __forceinline__ const uint16_t *token_row(const uint16_t *sink, const uint16_t *open, const uint16_t *in,
-                                                    int n0, int pos) {
-  if (pos >= n0) return in + (size_t)(pos - n0) * DT;
+                                                    int n0, int pos, int hd) {
+  if (pos >= n0) return in + (size_t)(pos - n0) * hd;
   if (pos < G) return sink + (size_t)pos * DT;
   return open + (size_t)(pos - (n0 - 1) / G * G) * DT;
+}
+// whether the channel ch of the token's row is stored (the input's rows end at hd)
+__device__ __forceinline__ bool token_has(int n0, int pos, int hd, int ch) { return pos < n0 || ch < hd; }
+template <class Pos>
+__device__ __forceinline__ uint16_t tok_u16(const uint16_t *sink, const uint16_t *open, const uint16_t *in, int n0, int pos, int hd, int ch) {
+  return token_has(n0, pos, hd, ch) ? InputLoad<Pos>::get(token_row(sink, open, in, n0, pos, hd) + ch) : (uint16_t)0;
+}
+// 8 channels from channel ch (a multiple of 8)
+template <class Pos>
+__device__ __forceinline__ uint4 tok_u4(const uint16_t *sink, const uint16_t *open, const uint16_t *in, int n0, int pos, int hd, int ch) {
+  return token_has(n0, pos, hd, ch) ? Pos::ro(reinterpret_cast<const uint4 *>(token_row(sink, open, in, n0, pos, hd) + ch)) : make_uint4(0u, 0u, 0u, 0u);
 }
 
 // x rounded to BF16 toward -inf (up = false) or +inf: round to nearest, then one step if that went the wrong way
@@ -64,7 +76,7 @@ template <int CB, int FB, int T, class Pos = Grid>
 __device__ __forceinline__ void close_group(const PrefillArgs &a, int n0, int g, int bh, uint8_t (&code)[2][G][D]) {
   constexpr int RC = record_bytes<CB>(), RF = record_bytes<FB>();
   const int c = Pos::tid();
-  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
+  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * a.hd;
   const size_t unit = (size_t)bh * a.hs + (size_t)g * a.gs;
   uint16_t *meta = const_cast<uint16_t *>(a.c.meta) + unit * 512 * H;
   if (a.c.tc_images && c == 0) *image_flag(a.c, unit) = 0u;  // its image is stale
@@ -79,7 +91,7 @@ __device__ __forceinline__ void close_group(const PrefillArgs &a, int n0, int g,
       const int ch = hh * D + c;
       float lo = INFINITY, hi = -INFINITY;
       for (int t = 0; t < G; ++t) {
-        const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + ch));
+        const float e = bf16(tok_u16<Pos>(sink, open, in, n0, g * G + t, a.hd, ch));
         lo = fminf(lo, e); hi = fmaxf(hi, e);
       }
       const uint16_t ub = bf16_dir(lo, false);
@@ -87,7 +99,7 @@ __device__ __forceinline__ void close_group(const PrefillArgs &a, int n0, int g,
       const uint16_t us = bf16_dir(__fmul_rn(__fsub_rn(hi, base), 1.f / 63.f), true);
       const float step = bf16(us), inv = step > 0.f ? __frcp_rn(step) : 0.f;
       for (int t = 0; t < G; ++t) {
-        const float e = bf16(InputLoad<Pos>::get(token_row(sink, open, in, n0, g * G + t) + ch));
+        const float e = bf16(tok_u16<Pos>(sink, open, in, n0, g * G + t, a.hd, ch));
         const float r = rintf(__fmul_rn(__fsub_rn(e, base), inv));
         code[x][t][c] = (uint8_t)fminf(fmaxf(r, 0.f), 63.f);
       }
@@ -150,8 +162,9 @@ template <class Pos = Grid>
 __device__ __forceinline__ void finish_item(const PrefillArgs &a) {
   const int bh = Pos::x(), n0 = n0_of<Pos>(a, bh), n1 = n0 + count_of<Pos>(a), gl = (n1 - 1) / G;
   const bool fresh = n0 == 0 || (n0 - 1) / G != gl;  // the open group is a new one
-  constexpr int RV = DT / 8;  // uint4 per token row
-  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
+  constexpr int RV = DT / 8;  // uint4 per token row of the windows
+  const int RI = a.hd / 8;    // of the input
+  const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * a.hd;
 #pragma unroll
   for (int x = 0; x < 2; ++x) {
     const uint4 *in = reinterpret_cast<const uint4 *>((x ? a.v : a.k) + ih);
@@ -159,9 +172,10 @@ __device__ __forceinline__ void finish_item(const PrefillArgs &a) {
     uint4 *sink = reinterpret_cast<uint4 *>(const_cast<uint16_t *>(x ? a.c.exact_sink_v : a.c.exact_sink_k) + eh);
     for (int e = threadIdx.x; e < G * RV; e += blockDim.x) {
       const int t = e / RV, pos = gl * G + t;
-      if (pos >= n0 && pos < n1) open[e] = InputLoad<Pos>::get(in + (size_t)(pos - n0) * RV + (e % RV));
+      const bool real = e % RV < RI;  // (the channels past hd: 0)
+      if (pos >= n0 && pos < n1) open[e] = real ? InputLoad<Pos>::get(in + (size_t)(pos - n0) * RI + (e % RV)) : make_uint4(0u, 0u, 0u, 0u);
       else if (fresh && pos >= n1) open[e] = make_uint4(0u, 0u, 0u, 0u);
-      if (t >= n0 && t < n1) sink[e] = InputLoad<Pos>::get(in + (size_t)(t - n0) * RV + (e % RV));
+      if (t >= n0 && t < n1) sink[e] = real ? InputLoad<Pos>::get(in + (size_t)(t - n0) * RI + (e % RV)) : make_uint4(0u, 0u, 0u, 0u);
     }
   }
 }
@@ -484,14 +498,14 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
   // ---- the BF16 groups: the sink (group 0, for rows whose own group is later) and the rows' own groups, by
   // quarter groups (32 tokens, 2 sub-blocks) in stage 1's memory; QK lanes take tokens 2 b, 2 b + 1 -----------
   {
-    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
+    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * a.hd;
     const uint16_t *sink_k = a.c.exact_sink_k + eh, *sink_v = a.c.exact_sink_v + eh;
     const uint16_t *open_k = a.c.exact_open_k + eh, *open_v = a.c.exact_open_v + eh;
     const uint16_t *in_k = a.k + ih, *in_v = a.v + ih;
     uint16_t *kx = sm.st[1].t.x, *vx = sm.st[2].t.x;  // (a half of the quarter's K, of its V: 32 tokens x 128 channels)
     const uint4 *qrow[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) qrow[i] = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, valid[i] ? r0 + rr + i : r0) * DT);
+    for (int i = 0; i < 4; ++i) qrow[i] = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, valid[i] ? r0 + rr + i : r0) * a.hd);
     for (int gx = 0; gx <= g_hi; ++gx) {
       if (gx > 0 && gx < g_lo) continue;  // neither the sink nor any row's own group
       for (int qtr = 0; qtr < 4; ++qtr) {
@@ -510,7 +524,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
           for (int e = t; e < 32 * 16; e += CTH) {  // K rows of the quarter, channels 128 hh ..; quads swizzled by token
             const int tk = e >> 4, qd = e & 15, pt = min(t0 + tk, n1 - 1);
             reinterpret_cast<uint4 *>(kx)[tk * 16 + (qd ^ (tk & 15))] =
-                Pos::ro(reinterpret_cast<const uint4 *>(token_row(sink_k, open_k, in_k, n0, pt)) + 16 * hh + qd);
+                tok_u4<Pos>(sink_k, open_k, in_k, n0, pt, a.hd, 8 * (16 * hh + qd));
           }
           bar_sync(BAR_CONS, CTH);
           if (!act) continue;
@@ -525,7 +539,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              const uint4 qq = Pos::ro(qrow[i] + 16 * hh + e);
+              const uint4 qq = 8 * (16 * hh + e) < a.hd ? Pos::ro(qrow[i] + 16 * hh + e) : make_uint4(0u, 0u, 0u, 0u);
               float q8[8];
               bf16x4(qq.x, qq.y, q8); bf16x4(qq.z, qq.w, q8 + 4);
 #pragma unroll
@@ -579,7 +593,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
           for (int e = t; e < 32 * 16; e += CTH) {  // V rows of the quarter, channels 128 hh ..
             const int tk = e >> 4, qd = e & 15, pt = min(t0 + tk, n1 - 1);
             reinterpret_cast<uint4 *>(vx)[tk * 16 + qd] =
-                Pos::ro(reinterpret_cast<const uint4 *>(token_row(sink_v, open_v, in_v, n0, pt)) + 16 * hh + qd);
+                tok_u4<Pos>(sink_v, open_v, in_v, n0, pt, a.hd, 8 * (16 * hh + qd));
           }
           bar_sync(BAR_CONS, CTH);
           if (!act) continue;
@@ -618,7 +632,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
 
   // ---- the closed groups, streamed newest first -------------------------------------------------------
   const int qrow_q = 8 * warp + (lane >> 2);  // the quantizing lane's row: its 32 channels of each half of the head
-  const uint4 *qp = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, min(r0 + qrow_q, rows - 1)) * DT) + 4 * (lane & 3);
+  const uint4 *qp = reinterpret_cast<const uint4 *>(a.q + qrow_of(a, bh, min(r0 + qrow_q, rows - 1)) * a.hd) + 4 * (lane & 3);
   for (int it = 0, tt = 0; it < nhalf; ++it) {  // the half groups; tt: the tile of the ring
     const int g = group_of(it), half = it & 1;
     bool inc[4];
@@ -634,7 +648,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
       if (act) {
         uint4 qv4[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) qv4[i] = r0 + qrow_q < rows ? Pos::ro(qp + 16 * hh + i) : make_uint4(0u, 0u, 0u, 0u);
+        for (int i = 0; i < 4; ++i) qv4[i] = r0 + qrow_q < rows && 8 * (4 * (lane & 3) + i) + 128 * hh < a.hd ? Pos::ro(qp + 16 * hh + i) : make_uint4(0u, 0u, 0u, 0u);
         const float2 rq = quantize_warp(a, st.meta, sm.qhat, warp, lane, qv4);
         float2 rcv[4];  // per row (sq, q . base_K) of the half
 #pragma unroll
@@ -753,7 +767,7 @@ __device__ __forceinline__ void stream_item(const PrefillArgs &a, StreamSmem<War
       uint32_t w[4];
 #pragma unroll
       for (int c = 0; c < 4; ++c) w[c] = to_bf16(o[i][hh][2 * c] * inv) | (uint32_t)to_bf16(o[i][hh][2 * c + 1] * inv) << 16;
-      reinterpret_cast<uint4 *>(a.out + qr)[16 * hh + b] = make_uint4(w[0], w[1], w[2], w[3]);
+      if (8 * b + 128 * hh < a.hd) reinterpret_cast<uint4 *>(a.out + qr)[16 * hh + b] = make_uint4(w[0], w[1], w[2], w[3]);
     }
   }
 }

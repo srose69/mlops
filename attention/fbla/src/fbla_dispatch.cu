@@ -32,26 +32,31 @@ constexpr int n_dims = (int)(sizeof dims / sizeof dims[0]);
 thread_local int last_dim = 0;       // the dimension of the last call, 0: the error is this file's
 thread_local char error_buf[160] = {0};
 
-// the index of the dimension of a call in dims, or -1 (the error is set)
+// the build for a head of hd channels (a multiple of 8): the smallest dimension of dims that holds it and is at most 128 channels wider (a head is a
+// multiple of 128 channels in the cache, the channels past hd zero), or -1
+int build_of(int head_dim) {
+  const int hd = head_dim == 0 ? 128 : head_dim;
+  int best = -1;
+  if (hd >= 8 && hd % 8 == 0)
+    for (int i = 0; i < n_dims; ++i)
+      if (dims[i] >= hd && dims[i] - 128 < hd && (best < 0 || dims[i] < dims[best])) best = i;
+  return best;
+}
+
+// the index of the build of a call in dims, or -1 (the error is set)
 int index_of(int head_dim) {
-  const int d = head_dim == 0 ? 128 : head_dim;
-  for (int i = 0; i < n_dims; ++i) {
-    if (dims[i] == d) { last_dim = d; return i; }
-  }
+  const int i = build_of(head_dim);
+  if (i >= 0) { last_dim = dims[i]; return i; }
   last_dim = 0;
-  std::snprintf(error_buf, sizeof error_buf, "head_dim %d: this build of the library supports", head_dim);
+  std::snprintf(error_buf, sizeof error_buf, "head_dim %d: a multiple of 8 up to a dimension this build of the library has, at most 128 below it:", head_dim);
   size_t n = std::strlen(error_buf);
-  for (int i = 0; i < n_dims && n + 8 < sizeof error_buf; ++i) n += (size_t)std::snprintf(error_buf + n, sizeof error_buf - n, " %d", dims[i]);
+  for (int j = 0; j < n_dims && n + 8 < sizeof error_buf; ++j) n += (size_t)std::snprintf(error_buf + n, sizeof error_buf - n, " %d", dims[j]);
   return -1;
 }
 
 }  // namespace
 
-extern "C" int mlops_fbla_head_dim_supported(int head_dim) {
-  const int d = head_dim == 0 ? 128 : head_dim;
-  for (int i = 0; i < n_dims; ++i) if (dims[i] == d) return 1;
-  return 0;
-}
+extern "C" int mlops_fbla_head_dim_supported(int head_dim) { return build_of(head_dim) >= 0; }
 
 MLOPS_FBLA_IMPLEMENTATIONS(mlops_fbla_decode_scratch_bytes)
 MLOPS_FBLA_IMPLEMENTATIONS(mlops_fbla_decode)

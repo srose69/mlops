@@ -85,7 +85,9 @@ typedef struct {
   int64_t out_head_stride, out_token_stride;
   /* Device lengths (the *_at calls): 0, one *length for every batch row; 1, length[b] for row b (decode_at, append_at, qkv_at; not prefill_at). */
   int length_stride;
-  /* The head dimension: 0 or 128, or another one the library was built for (mlops_fbla_head_dim_supported). */
+  /* The head dimension of q, k, v and the output (rows of head_dim channels): 0 is 128; a multiple of 8 up to a dimension the library was built for (a multiple of
+   * 128: DIMS) and at most 128 below it, see mlops_fbla_head_dim_supported. The cache has the build's dimension, its channels past head_dim zero; scale 0 is
+   * 1 / sqrt(head_dim). */
   int head_dim;
 } mlops_fbla_config;
 

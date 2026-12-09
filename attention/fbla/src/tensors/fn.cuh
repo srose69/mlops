@@ -41,9 +41,14 @@ __device__ __forceinline__ float q_half(uint32_t w, int e, int zk) {  // BF16 ha
 
 // q rows g and g + 8 (row0, row1), lane t's words 4 c + t
 template <class Pos = Grid>
-__device__ __forceinline__ void q_load(uint32_t (&q)[2][16], const uint16_t *row0, const uint16_t *row1, int t) {
+__device__ __forceinline__ void q_load(uint32_t (&q)[2][16], const uint16_t *row0, const uint16_t *row1, int t, int hd) {
   const uint32_t *p0 = reinterpret_cast<const uint32_t *>(row0) + t, *p1 = reinterpret_cast<const uint32_t *>(row1) + t;
-  unroll<16>([&](auto c) { q[0][c] = Pos::ro(p0 + 4 * c); q[1][c] = Pos::ro(p1 + 4 * c); });
+  // (the channels past hd are 0: the words of channels 8 c + 2 t, + 1)
+  unroll<16>([&](auto c) {
+    const bool in = 8 * decltype(c)::value + 2 * t < hd;
+    q[0][c] = in ? Pos::ro(p0 + 4 * c) : 0u;
+    q[1][c] = in ? Pos::ro(p1 + 4 * c) : 0u;
+  });
 }
 
 // ---- q-hat: quant_p1<0 .. 3>, quant_scale, quant_p2<0 .. 3> in this order -----------------------------------------

@@ -60,6 +60,17 @@ static uint16_t f2b_dir(float x, int dir) {  // toward -inf (dir < 0) or +inf
 constexpr int D = 128, G = 128, S = 16;
 static thread_local int DT = 128;  // (thread-local: the jobs of the dimensions run side by side, each sets its own)
 static int H() { return DT / D; }
+// the head dimension of the caller's tensors (a multiple of 8, at most DT, more than DT - 128): 0 is DT; the channels past it are 0 in q, k and v, the rows of the
+// tensors the library gets and gives have hdim() channels
+static thread_local int HD = 0;
+static int hdim() { return HD ? HD : DT; }
+// rows of DT channels -> rows of hdim() channels (the channels past it are 0)
+template <class T> static std::vector<T> pack_rows(const std::vector<T> &p, size_t rows) {
+  if (hdim() == DT) return p;
+  std::vector<T> r(rows * hdim());
+  for (size_t i = 0; i < rows; ++i) std::copy_n(p.begin() + i * DT, hdim(), r.begin() + i * hdim());
+  return r;
+}
 
 // mlops_fbla.h, written from its text: the byte of a record holding word w of K (tensor 0) or V (1) of a lane.
 static int word_at(int bits, int tensor, int lane, int w) {
@@ -103,15 +114,15 @@ struct Case {
     std::normal_distribution<float> n01(0.f, 1.f);
     const size_t heads = (size_t)B * KH, pad = (size_t)groups * G;
     q.resize((size_t)B * QH * DT); qb.resize(q.size());
-    for (size_t i = 0; i < q.size(); ++i) { qb[i] = f2b(1.5f * n01(r)); q[i] = b2f(qb[i]); }
+    for (size_t i = 0; i < q.size(); ++i) { qb[i] = (int)(i % DT) < hdim() ? f2b(1.5f * n01(r)) : 0; q[i] = b2f(qb[i]); }
     k.assign(heads * pad * DT, 0.f); v.assign(k.size(), 0.f);
     std::vector<float> chan(DT);
     for (int c = 0; c < DT; ++c) chan[c] = .2f + 1.5f * fabsf(n01(r));  // uneven channel ranges, as in K
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < N; ++t)
         for (int c = 0; c < DT; ++c) {
-          k[(h * pad + t) * DT + c] = b2f(f2b(chan[c] * n01(r) + (c % 7 == 0 ? 3.f : 0.f)));
-          v[(h * pad + t) * DT + c] = b2f(f2b(n01(r)));
+          k[(h * pad + t) * DT + c] = c < hdim() ? b2f(f2b(chan[c] * n01(r) + (c % 7 == 0 ? 3.f : 0.f))) : 0.f;
+          v[(h * pad + t) * DT + c] = c < hdim() ? b2f(f2b(n01(r))) : 0.f;
         }
     // metadata and codes of every group (the exact groups' are unused)
     kbase.resize(heads * cgroups * DT); kstep.resize(kbase.size()); vbase.resize(kbase.size()); vstep.resize(kbase.size());
@@ -182,7 +193,7 @@ struct Case {
   std::vector<double> reference_at(int P, const float *qv, int pc = S, int pe = S, bool fpe = false, bool joint = false) const {
     const int groups = (P + G - 1) / G, nb = groups * 8, N = P;
     const size_t pad = (size_t)this->groups * G;
-    const float sl = (1.f / sqrtf((float)DT)) * 1.4426950408889634f;  // FP32, as the kernel scales q
+    const float sl = (1.f / sqrtf((float)hdim())) * 1.4426950408889634f;  // FP32, as the kernel scales q
     const double hoff = .5 * ((1 << fb) - 1);
     std::vector<double> out((size_t)B * QH * DT);
     for (int b = 0; b < B; ++b)
@@ -347,16 +358,16 @@ template <class T> static T *own(T *base, size_t unit, size_t heads) { return ba
 
 static int run(int cb, int fb, int B, int QH, int KH, int N, float tau, unsigned seed, int capacity = 0) {
   Case c(cb, fb, B, QH, KH, N, tau, seed, capacity);
-  const std::vector<double> ref = c.reference();
+  const std::vector<double> ref = pack_rows(c.reference(), (size_t)B * QH);  // (rows of hdim() channels)
   const size_t heads = (size_t)B * KH, uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
-  uint16_t *dq = up(c.qb), *dmeta, *dsk = up(c.sk), *dsv = up(c.sv), *dok = up(c.ok), *dov = up(c.ov), *dout;
+  uint16_t *dq = up(pack_rows(c.qb, (size_t)B * QH)), *dmeta, *dsk = up(c.sk), *dsv = up(c.sv), *dok = up(c.ok), *dov = up(c.ov), *dout;
   uint8_t *dc, *df;
   place(c.meta, um, heads, c.cgroups, &dmeta);
   place(c.coarse, uc, heads, c.cgroups, &dc);
   place(c.fine, uf, heads, c.cgroups, &df);
   CK(cudaMalloc(&dout, ref.size() * 2));
   mlops_fbla_config cfg{B, QH, KH, N, 0.f, tau, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, capacity};
-  cfg.head_dim = DT;
+  cfg.head_dim = hdim();
   set_strides(cfg, heads);
   const size_t sz = mlops_fbla_decode_scratch_bytes(&cfg);
   void *scratch; CK(cudaMalloc(&scratch, sz)); CK(cudaMemset(scratch, 0xFF, sz));  // no initial contents required
@@ -378,7 +389,7 @@ static int run(int cb, int fb, int B, int QH, int KH, int N, float tau, unsigned
     const double rel = sqrt(rms / nrm);
     const bool ok = rel < 4e-3 && worst < 2e-2 && same;
     char dims[16] = "";
-    if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+    if (hdim() != 128) snprintf(dims, sizeof dims, " D=%d", hdim());
     say("[%s] %d+%d%s B=%d heads %d/%d N=%-6d capacity %-6d tau %-6g run %d%s: rel. RMS error %.2e, max abs %.2e%s\n",
            ok ? "PASS" : "FAIL", cb, fb, dims, B, QH, KH, N, capacity, tau, rep, g_strided ? " (strided)" : "", rel, worst,
            same ? "" : ", differs from run 0");
@@ -413,7 +424,7 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
   std::mt19937 r(seed + 1000);
   std::normal_distribution<float> n01(0.f, 1.f);
   std::vector<float> qall((size_t)B * QH * N * DT);  // [B, QH, N, DT]
-  for (auto &x : qall) x = b2f(f2b(1.5f * n01(r)));
+  for (size_t i = 0; i < qall.size(); ++i) qall[i] = (int)(i % DT) < hdim() ? b2f(f2b(1.5f * n01(r))) : 0.f;
   const size_t uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
   std::vector<uint8_t> zc(c.coarse.size(), 0), zf(c.fine.size(), 0);
   std::vector<uint16_t> zm(c.meta.size(), 0), ze(heads * G * DT, 0);
@@ -426,7 +437,7 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
   uint8_t *dimg = nullptr;
   if (g_images) {  // zero-filled once, then kept over the chunks (strided: the other layers' slots random)
     mlops_fbla_config one{1, 1, 1, 0, 0.f, 0.f, MLOPS_FBLA_3P3, G};
-    one.head_dim = DT;
+    one.head_dim = hdim();
     const size_t slot = mlops_fbla_images_bytes(&one);
     place(std::vector<uint8_t>(heads * c.cgroups * slot, 0), slot, heads, c.cgroups, &dimg);
     cache.tc_images = own(dimg, slot, heads);
@@ -445,17 +456,19 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
     for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
       for (int t = 0; t < cnt; ++t)
         for (int x = 0; x < DT; ++x) qh[(hq * cnt + t) * DT + x] = f2b(qall[(hq * N + n0 + t) * DT + x]);
-    uint16_t *dk = up(kh), *dv = up(vh), *dq = up(qh), *dout;
-    CK(cudaMalloc(&dout, qh.size() * 2));
+    // (the library's tensors: rows of hdim() channels)
+    const std::vector<uint16_t> pkh = pack_rows(kh, heads * cnt), pvh = pack_rows(vh, heads * cnt), pqh = pack_rows(qh, (size_t)B * QH * cnt);
+    uint16_t *dk = up(pkh), *dv = up(pvh), *dq = up(pqh), *dout;
+    CK(cudaMalloc(&dout, pqh.size() * 2));
     mlops_fbla_config cfg{B, QH, KH, n0, 0.f, 0.f, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, N};
-    cfg.head_dim = DT;
+    cfg.head_dim = hdim();
     set_strides(cfg, heads);
     if (mlops_fbla_prefill(&cfg, cnt, append_only ? nullptr : dq, dk, dv, &cache, append_only ? nullptr : dout, 0)) {
       fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1);
     }
     CK(cudaDeviceSynchronize());
     if (!append_only) {
-      std::vector<uint16_t> got(qh.size());
+      std::vector<uint16_t> got(pqh.size());
       CK(cudaMemcpy(got.data(), dout, got.size() * 2, cudaMemcpyDeviceToHost));
       for (int t = 0; t < cnt; ++t) {
         const int p = n0 + t;
@@ -465,8 +478,8 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
           for (int x = 0; x < DT; ++x) qv[hq * DT + x] = qall[(hq * N + p) * DT + x];
         const std::vector<double> ref = c.reference_at(p + 1, qv.data(), tc ? G : S, tc ? 64 : S, tc, tc && DT > 128);
         for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
-          for (int x = 0; x < DT; ++x) {
-            const double e = b2f(got[(hq * cnt + t) * DT + x]) - ref[hq * DT + x];
+          for (int x = 0; x < hdim(); ++x) {
+            const double e = b2f(got[(hq * cnt + t) * hdim() + x]) - ref[hq * DT + x];
             err2 += e * e; nrm2 += ref[hq * DT + x] * ref[hq * DT + x]; worst = std::max(worst, fabs(e));
           }
         ++checked;
@@ -490,7 +503,7 @@ static int run_prefill(int cb, int fb, int B, int QH, int KH, int N, unsigned se
   const double rel = nrm2 > 0 ? sqrt(err2 / nrm2) : 0;
   const bool ok = bad == 0 && (append_only || (rel < 4e-3 && worst < 2e-2));
   char dims[16] = "";
-  if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+  if (hdim() != 128) snprintf(dims, sizeof dims, " D=%d", hdim());
   say("[%s] prefill %d+%d%s B=%d heads %d/%d N=%-6d chunks %-3zu%s%s: ", ok ? "PASS" : "FAIL", cb, fb, dims, B, QH, KH, N,
          chunks.size(), append_only ? " (append only)" : g_images ? " (images)" : "", g_strided ? " (strided)" : "");
   if (!append_only) say("%ld positions, rel. RMS error %.2e, max abs %.2e; ", checked, rel, worst);
@@ -783,14 +796,14 @@ __global__ void ref_rope(const uint16_t *x, uint16_t *y, const int *length, int 
   y[h * dt + i + dt / 2] = st(y2);
 }
 static float host_bf16r(float x) { return b2f(f2b(x)); }
-// the lane's elements in the device's order: 2 l, 2 l + 1 (+ 64 j) of the first half of the head for j < H, then those of the second half
+// the lane's elements in the device's order: 2 l, 2 l + 1 (+ 64 j) of the first half of the head for j < H, then those of the second half (those past hd: 0)
 static std::vector<uint16_t> host_norm(const uint16_t *x, const std::vector<uint16_t> &w, float eps) {
-  const int M = DT / 2;
+  const int hd = hdim(), M = hd / 2;
   float lanes[32];
   for (int l = 0; l < 32; ++l) {
     std::vector<float> v;
-    for (int j = 0; j < H(); ++j) { v.push_back(b2f(x[64 * j + 2 * l])); v.push_back(b2f(x[64 * j + 2 * l + 1])); }
-    for (int j = 0; j < H(); ++j) { v.push_back(b2f(x[M + 64 * j + 2 * l])); v.push_back(b2f(x[M + 64 * j + 2 * l + 1])); }
+    for (int j = 0; j < H(); ++j) { const bool on = 64 * j + 2 * l < M; v.push_back(on ? b2f(x[64 * j + 2 * l]) : 0.f); v.push_back(on ? b2f(x[64 * j + 2 * l + 1]) : 0.f); }
+    for (int j = 0; j < H(); ++j) { const bool on = 64 * j + 2 * l < M; v.push_back(on ? b2f(x[M + 64 * j + 2 * l]) : 0.f); v.push_back(on ? b2f(x[M + 64 * j + 2 * l + 1]) : 0.f); }
     float s = v[0] * v[0];
     for (size_t i = 1; i < v.size(); ++i) s = fmaf(v[i], v[i], s);
     lanes[l] = s;
@@ -800,23 +813,23 @@ static std::vector<uint16_t> host_norm(const uint16_t *x, const std::vector<uint
     for (int l = 0; l < 32; ++l) nx[l] = lanes[l] + lanes[l ^ o];
     memcpy(lanes, nx, sizeof nx);
   }
-  const float r = (float)(1.0 / sqrt((double)(lanes[0] * (1.f / DT) + eps)));
-  std::vector<uint16_t> y(DT);
-  for (int e = 0; e < DT; ++e) y[e] = f2b(host_bf16r(b2f(x[e]) * r) * b2f(w[e]));
+  const float r = (float)(1.0 / sqrt((double)(lanes[0] * (1.f / (float)hd) + eps)));
+  std::vector<uint16_t> y(hd);
+  for (int e = 0; e < hd; ++e) y[e] = f2b(host_bf16r(b2f(x[e]) * r) * b2f(w[e]));
   return y;
 }
 static int run_qkv(int cb, int fb, int B, int QH, int KH, int n0, int steps, bool norm, unsigned seed) {
   const int cap = n0 + steps + 100, qg = QH / KH;
-  const size_t heads = (size_t)B * KH, cg = (cap + G - 1) / G, row = (size_t)KH * (qg + 2) * DT;
+  const size_t heads = (size_t)B * KH, cg = (cap + G - 1) / G, row = (size_t)KH * (qg + 2) * hdim();
   const size_t uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
   std::mt19937 r(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
   auto randn = [&](size_t n, float sd) { std::vector<uint16_t> v(n); for (auto &x : v) x = f2b(sd * n01(r)); return v; };
   const float eps = 1e-6f;
-  const std::vector<uint16_t> qw = randn(DT, 0.5f), kw = randn(DT, 0.5f);
-  std::vector<float> freq(4 * (DT / 2));
-  for (int i = 0; i < DT / 2; ++i) {  // mlops_rope_freq of theta 1e6
-    const double f = pow(1e6, -2.0 * i / DT) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
+  const std::vector<uint16_t> qw = randn(hdim(), 0.5f), kw = randn(hdim(), 0.5f);
+  std::vector<float> freq(4 * (hdim() / 2));
+  for (int i = 0; i < hdim() / 2; ++i) {  // mlops_rope_freq of theta 1e6
+    const double f = pow(1e6, -2.0 * i / hdim()) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
     freq[4 * i] = (float)f; freq[4 * i + 1] = (float)(f - (float)f);
     freq[4 * i + 2] = (float)g; freq[4 * i + 3] = (float)(g - (float)g);
   }
@@ -830,35 +843,35 @@ static int run_qkv(int cb, int fb, int B, int QH, int KH, int n0, int steps, boo
            k.e + 3 * heads * G * DT, nullptr};
   }
   mlops_fbla_config cfg{B, QH, KH, 0, 0.f, 0.f, cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2, cap, 0, 0};
-  cfg.head_dim = DT;
+  cfg.head_dim = hdim();
   set_strides(cfg, heads);
   if (n0) {
-    const std::vector<uint16_t> kv = randn(2 * heads * n0 * DT, 2.f);
+    const std::vector<uint16_t> kv = randn(2 * heads * n0 * hdim(), 2.f);
     uint16_t *d = up(kv);
     for (Cache &k : cache)
-      if (mlops_fbla_prefill(&cfg, n0, nullptr, d, d + heads * n0 * DT, &k.x, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
+      if (mlops_fbla_prefill(&cfg, n0, nullptr, d, d + heads * n0 * hdim(), &k.x, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
     cudaFree(d);
   }
   uint16_t *dqkv, *dqn, *dkn, *dv, *dqr, *dkr, *dqo, *dqw = up(qw), *dkw = up(kw);
   float *dfreq = up(freq);
   int *len[2];
-  CK(cudaMalloc(&dqkv, B * row * 2)); CK(cudaMalloc(&dqn, (size_t)B * QH * DT * 2)); CK(cudaMalloc(&dkn, heads * DT * 2));
-  CK(cudaMalloc(&dv, heads * DT * 2)); CK(cudaMalloc(&dqr, (size_t)B * QH * DT * 2)); CK(cudaMalloc(&dkr, heads * DT * 2));
-  CK(cudaMalloc(&dqo, (size_t)B * QH * DT * 2));
+  CK(cudaMalloc(&dqkv, B * row * 2)); CK(cudaMalloc(&dqn, (size_t)B * QH * hdim() * 2)); CK(cudaMalloc(&dkn, heads * hdim() * 2));
+  CK(cudaMalloc(&dv, heads * hdim() * 2)); CK(cudaMalloc(&dqr, (size_t)B * QH * hdim() * 2)); CK(cudaMalloc(&dkr, heads * hdim() * 2));
+  CK(cudaMalloc(&dqo, (size_t)B * QH * hdim() * 2));
   for (auto &l : len) { CK(cudaMalloc(&l, 4)); CK(cudaMemcpy(l, &n0, 4, cudaMemcpyHostToDevice)); }
-  const mlops_fbla_token tok{dqkv, dqkv + qg * DT, dqkv + (qg + 1) * DT, (int64_t)row, (int64_t)(qg + 2) * DT, (int64_t)(qg + 2) * DT,
+  const mlops_fbla_token tok{dqkv, dqkv + qg * hdim(), dqkv + (qg + 1) * hdim(), (int64_t)row, (int64_t)(qg + 2) * hdim(), (int64_t)(qg + 2) * hdim(),
                              norm ? dqw : nullptr, norm ? dkw : nullptr, eps, dfreq, 0.f, dqo};
   long qdiff = 0;
   for (int s = 0; s < steps; ++s) {
     const std::vector<uint16_t> h = randn(B * row, 2.f);
-    std::vector<uint16_t> qn((size_t)B * QH * DT), kn(heads * DT), vv(heads * DT);
+    std::vector<uint16_t> qn((size_t)B * QH * hdim()), kn(heads * hdim()), vv(heads * hdim());
     for (int b = 0; b < B; ++b)
       for (int g = 0; g < KH; ++g) {
-        const uint16_t *grp = h.data() + b * row + (size_t)g * (qg + 2) * DT;
+        const uint16_t *grp = h.data() + b * row + (size_t)g * (qg + 2) * hdim();
         for (int j = 0; j < qg + 2; ++j) {
-          std::vector<uint16_t> y(grp + j * DT, grp + (j + 1) * DT);
-          if (norm && j <= qg) y = host_norm(grp + j * DT, j < qg ? qw : kw, eps);
-          uint16_t *to = j < qg ? &qn[(((size_t)b * QH) + g * qg + j) * DT] : j == qg ? &kn[((size_t)b * KH + g) * DT] : &vv[((size_t)b * KH + g) * DT];
+          std::vector<uint16_t> y(grp + j * hdim(), grp + (j + 1) * hdim());
+          if (norm && j <= qg) y = host_norm(grp + j * hdim(), j < qg ? qw : kw, eps);
+          uint16_t *to = j < qg ? &qn[(((size_t)b * QH) + g * qg + j) * hdim()] : j == qg ? &kn[((size_t)b * KH + g) * hdim()] : &vv[((size_t)b * KH + g) * hdim()];
           std::copy(y.begin(), y.end(), to);
         }
       }
@@ -868,8 +881,8 @@ static int run_qkv(int cb, int fb, int B, int QH, int KH, int n0, int steps, boo
     CK(cudaMemcpy(dv, vv.data(), vv.size() * 2, cudaMemcpyHostToDevice));
     // the parts: RoPE of the normalized q and k, k / v appended
     const auto *fr = reinterpret_cast<const mlops_rope_detail::Freq *>(dfreq);
-    ref_rope<<<B * QH, DT / 2>>>(dqn, dqr, len[0], 0, fr, DT);
-    ref_rope<<<(int)heads, DT / 2>>>(dkn, dkr, len[0], 0, fr, DT);
+    ref_rope<<<B * QH, hdim() / 2>>>(dqn, dqr, len[0], 0, fr, hdim());
+    ref_rope<<<(int)heads, hdim() / 2>>>(dkn, dkr, len[0], 0, fr, hdim());
     if (mlops_fbla_append_at(&cfg, len[0], dkr, dv, &cache[0].x, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
     advance<<<1, 1>>>(len[0]);
     // fused
@@ -896,7 +909,7 @@ static int run_qkv(int cb, int fb, int B, int QH, int KH, int n0, int steps, boo
   }
   const bool ok = qdiff == 0 && bytes == 0;
   char dims[16] = "";
-  if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+  if (hdim() != 128) snprintf(dims, sizeof dims, " D=%d", hdim());
   say("[%s] qkv_at %d+%d%s B=%d heads %d/%d tokens %d .. %d %s%s: q differing %ld, cache elements differing %ld\n", ok ? "PASS" : "FAIL",
          cb, fb, dims, B, QH, KH, n0, n0 + steps, norm ? "q/k norm" : "no norm", g_strided ? " (strided)" : "", qdiff, bytes);
   for (Cache &k : cache) for (void *x : {(void *)k.cb_, (void *)k.fb_, (void *)k.mb_, (void *)k.e}) cudaFree(x);
@@ -999,58 +1012,58 @@ static int run_out_layout(int cb, int fb, int QH, int KH, int n0, int count, int
 // outputs untouched.
 static int run_qkv_chunk(int QH, int KH, int n0, int count, int max_count, bool norm, unsigned seed) {
   const int qg = QH / KH, cap = n0 + max_count + 8;
-  const size_t row = (size_t)KH * (qg + 2) * DT;
+  const size_t row = (size_t)KH * (qg + 2) * hdim();
   std::mt19937 r(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
   auto randn = [&](size_t n, float sd) { std::vector<uint16_t> v(n); for (auto &x : v) x = f2b(sd * n01(r)); return v; };
   const float eps = 1e-6f;
-  const std::vector<uint16_t> qw = randn(DT, 0.5f), kw = randn(DT, 0.5f), h = randn(max_count * row, 2.f);
-  std::vector<float> freq(4 * (DT / 2));
-  for (int i = 0; i < DT / 2; ++i) {
-    const double f = pow(1e6, -2.0 * i / DT) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
+  const std::vector<uint16_t> qw = randn(hdim(), 0.5f), kw = randn(hdim(), 0.5f), h = randn(max_count * row, 2.f);
+  std::vector<float> freq(4 * (hdim() / 2));
+  for (int i = 0; i < hdim() / 2; ++i) {
+    const double f = pow(1e6, -2.0 * i / hdim()) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
     freq[4 * i] = (float)f; freq[4 * i + 1] = (float)(f - (float)f);
     freq[4 * i + 2] = (float)g; freq[4 * i + 3] = (float)(g - (float)g);
   }
-  const size_t qn = (size_t)QH * max_count * DT, kn = (size_t)KH * max_count * DT;
+  const size_t qn = (size_t)QH * max_count * hdim(), kn = (size_t)KH * max_count * hdim();
   std::vector<uint16_t> wq(qn, 0xA5A5), wk(kn, 0xA5A5), wv(kn, 0xA5A5);  // the expected outputs, poison where untouched
   int *len, *cnt;
   CK(cudaMalloc(&len, 4)); CK(cudaMemcpy(len, &n0, 4, cudaMemcpyHostToDevice));
   CK(cudaMalloc(&cnt, 4)); CK(cudaMemcpy(cnt, &count, 4, cudaMemcpyHostToDevice));
   uint16_t *dx, *dnorm, *dro;
-  CK(cudaMalloc(&dnorm, (size_t)QH * DT * 2)); CK(cudaMalloc(&dro, (size_t)QH * DT * 2));
+  CK(cudaMalloc(&dnorm, (size_t)QH * hdim() * 2)); CK(cudaMalloc(&dro, (size_t)QH * hdim() * 2));
   float *dfreq = up(freq);
   const auto *fr = reinterpret_cast<const mlops_rope_detail::Freq *>(dfreq);
   for (int i = 0; i < count; ++i) {
-    std::vector<uint16_t> qs((size_t)QH * DT), ks((size_t)KH * DT), vs((size_t)KH * DT);
+    std::vector<uint16_t> qs((size_t)QH * hdim()), ks((size_t)KH * hdim()), vs((size_t)KH * hdim());
     for (int g = 0; g < KH; ++g) {
-      const uint16_t *grp = h.data() + i * row + (size_t)g * (qg + 2) * DT;
+      const uint16_t *grp = h.data() + i * row + (size_t)g * (qg + 2) * hdim();
       for (int j = 0; j < qg + 2; ++j) {
-        std::vector<uint16_t> y(grp + j * DT, grp + (j + 1) * DT);
-        if (norm && j <= qg) y = host_norm(grp + j * DT, j < qg ? qw : kw, eps);
-        uint16_t *to = j < qg ? &qs[((size_t)g * qg + j) * DT] : j == qg ? &ks[(size_t)g * DT] : &vs[(size_t)g * DT];
+        std::vector<uint16_t> y(grp + j * hdim(), grp + (j + 1) * hdim());
+        if (norm && j <= qg) y = host_norm(grp + j * hdim(), j < qg ? qw : kw, eps);
+        uint16_t *to = j < qg ? &qs[((size_t)g * qg + j) * hdim()] : j == qg ? &ks[(size_t)g * hdim()] : &vs[(size_t)g * hdim()];
         std::copy(y.begin(), y.end(), to);
       }
     }
     const auto rope = [&](const std::vector<uint16_t> &in, int heads) {
       CK(cudaMemcpy(dnorm, in.data(), in.size() * 2, cudaMemcpyHostToDevice));
-      ref_rope<<<heads, DT / 2>>>(dnorm, dro, len, i, fr, DT);
+      ref_rope<<<heads, hdim() / 2>>>(dnorm, dro, len, i, fr, hdim());
       std::vector<uint16_t> out(in.size());
       CK(cudaMemcpy(out.data(), dro, out.size() * 2, cudaMemcpyDeviceToHost));
       return out;
     };
     const auto qr = rope(qs, QH), kr = rope(ks, KH);
-    for (int a = 0; a < QH; ++a) std::copy(&qr[(size_t)a * DT], &qr[(size_t)(a + 1) * DT], &wq[((size_t)a * max_count + i) * DT]);
+    for (int a = 0; a < QH; ++a) std::copy(&qr[(size_t)a * hdim()], &qr[(size_t)(a + 1) * hdim()], &wq[((size_t)a * max_count + i) * hdim()]);
     for (int a = 0; a < KH; ++a) {
-      std::copy(&kr[(size_t)a * DT], &kr[(size_t)(a + 1) * DT], &wk[((size_t)a * max_count + i) * DT]);
-      std::copy(&vs[(size_t)a * DT], &vs[(size_t)(a + 1) * DT], &wv[((size_t)a * max_count + i) * DT]);
+      std::copy(&kr[(size_t)a * hdim()], &kr[(size_t)(a + 1) * hdim()], &wk[((size_t)a * max_count + i) * hdim()]);
+      std::copy(&vs[(size_t)a * hdim()], &vs[(size_t)(a + 1) * hdim()], &wv[((size_t)a * max_count + i) * hdim()]);
     }
   }
   dx = up(h);
   uint16_t *dq = up(std::vector<uint16_t>(qn, 0xA5A5)), *dk = up(std::vector<uint16_t>(kn, 0xA5A5)), *dv = up(std::vector<uint16_t>(kn, 0xA5A5));
   uint16_t *dqw = up(qw), *dkw = up(kw);
   mlops_fbla_config cfg{1, QH, KH, n0, 0.f, 0.f, MLOPS_FBLA_3P3, cap, 0, 0};
-  cfg.head_dim = DT;
-  const mlops_fbla_token tok{dx, dx + qg * DT, dx + (qg + 1) * DT, (int64_t)row, (int64_t)(qg + 2) * DT, (int64_t)(qg + 2) * DT,
+  cfg.head_dim = hdim();
+  const mlops_fbla_token tok{dx, dx + qg * hdim(), dx + (qg + 1) * hdim(), (int64_t)row, (int64_t)(qg + 2) * hdim(), (int64_t)(qg + 2) * hdim(),
                              norm ? dqw : nullptr, norm ? dkw : nullptr, eps, dfreq, 0.f, nullptr};
   cfg.tokens = 0;  // positions *length + 0 + i: n0 lives in *length
   const mlops_fbla_status st = mlops_fbla_qkv_prefill_at(&cfg, len, cnt, max_count, &tok, dq, dk, dv, 0);
@@ -1066,8 +1079,9 @@ static int run_qkv_chunk(int QH, int KH, int n0, int count, int max_count, bool 
   // the items describe the same pass: ranges that cover what it wrote, inside their arguments
   mlops_fbla_items pass[2];
   const int np = mlops_fbla_qkv_prefill_at_items(&cfg, len, cnt, max_count, &tok, dq, dk, dv, pass, 2);
-  long bad_ranges = np != 1;
-  for (int it = 0; np == 1 && it < pass[0].items; ++it) {
+  // (the items are for the build's head dimension: a smaller head is refused)
+  long bad_ranges = hdim() == DT ? np != 1 : np != -1;
+  for (int it = 0; hdim() == DT && np == 1 && it < pass[0].items; ++it) {
     mlops_fbla_item_range rg[16];
     const int nr = mlops_fbla_item_access(pass, 1, 0, it, rg, 16);
     bad_ranges += nr <= 0 || nr > 16;
@@ -1081,7 +1095,7 @@ static int run_qkv_chunk(int QH, int KH, int n0, int count, int max_count, bool 
   }
   const bool ok = diff == 0 && bad_ranges == 0;
   char dims[16] = "";
-  if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+  if (hdim() != 128) snprintf(dims, sizeof dims, " D=%d", hdim());
   say("[%s] qkv_prefill_at%s heads %d/%d positions %d + %d of %d %s: elements differing %ld, bad ranges %ld\n", ok ? "PASS" : "FAIL", dims, QH, KH, n0, count, max_count,
          norm ? "q/k norm" : "no norm", diff, bad_ranges);
   for (void *x : {(void *)len, (void *)cnt, (void *)dnorm, (void *)dro, (void *)dfreq, (void *)dx, (void *)dq, (void *)dk, (void *)dv, (void *)dqw, (void *)dkw})
@@ -1369,6 +1383,49 @@ int main() {
       add([=] { return run_qkv_chunk(2, 2, 0, 37, 40, norm, 111); });
       add([=] { return run_qkv_chunk(16, 8, 1000, 64, 64, norm, 112); });
       add([=] { return run_qkv_chunk(6, 2, 4097, 9, 40, norm, 114); });
+    }
+    dim = 128;
+  }
+  // The smaller heads (a multiple of 8 below a dimension of the library; the rows of the caller's tensors have hd channels, the cache the dimension's with 0
+  // channels past hd): decode first
+  for (const int hd : {16, 32, 64, 72, 80, 96, 120, 136, 192, 248}) {
+    const int dp = hd <= 128 ? 128 : 256;
+    if (!mlops_fbla_head_dim_supported(hd)) continue;
+    dim = dp;
+    const auto small = [&](std::function<int()> fn, bool strided = false, bool images = false) {
+      const int dpc = dp;
+      jobs.push_back([=] { g_strided = strided; g_images = images; DT = dpc; HD = hd; const int f = fn(); HD = 0; return f; });
+    };
+    for (int fmt = 0; fmt < 2; ++fmt) {
+      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
+      small([=] { return run(cb, fb, 1, 2, 2, 384, 1e-2f, 201); });
+      small([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, 202); });
+      small([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 203); });
+      small([=] { return run(cb, fb, 1, 16, 8, 20000, 3e-4f, 204); });
+      small([=] { return run(cb, fb, 1, 4, 2, 2048, 1e-30f, 207); });
+      small([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 208, 8192); });
+    }
+    for (int images = 0; images < (tc_prefill(dp) ? 2 : 1); ++images) {  // the prefill (tensor cores where the card has them), appends
+      const bool im = images;
+      for (int fmt = 0; fmt < 2; ++fmt) {
+        const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
+        small([=] { return run_prefill(cb, fb, 1, 2, 2, 100, 221, {100}); }, false, im);
+        small([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, 222, {1000}); }, false, im);
+        small([=] { return run_prefill(cb, fb, 2, 8, 2, 2048, 223, {300, 212, 128, 1, 1407}); }, false, im);
+        small([=] { return run_prefill(cb, fb, 1, 16, 8, 4096, 224, {1024, 1024, 2048}); }, false, im);
+        small([=] { return run_prefill(cb, fb, 1, 2, 2, 2000, 227, {1, 1, 254, 1744}, true); }, false, im);  // append only
+      }
+    }
+    for (int fmt = 0; fmt < 2; ++fmt) {  // the fused step input and a prefill chunk's inputs
+      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
+      small([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, 251); });
+      small([=] { return run_qkv(cb, fb, 2, 8, 2, 0, 300, true, 252); });
+      small([=] { return run_qkv(cb, fb, 1, 2, 2, 1000, 150, false, 253); });
+    }
+    for (bool norm : {true, false}) {
+      small([=] { return run_qkv_chunk(2, 2, 0, 37, 40, norm, 211); });
+      small([=] { return run_qkv_chunk(16, 8, 1000, 64, 64, norm, 212); });
+      small([=] { return run_qkv_chunk(6, 2, 4097, 9, 40, norm, 214); });
     }
     dim = 128;
   }

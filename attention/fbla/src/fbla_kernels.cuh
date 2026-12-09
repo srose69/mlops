@@ -119,6 +119,11 @@ __device__ __forceinline__ uint2 ldv64(const uint8_t *p) {
   return v;
 }
 
+// 4 channels (BF16) of the caller's row (its hd channels, the rest of the head 0) at channel ch
+template <class Pos> __device__ __forceinline__ uint2 row4(const uint16_t *row, int hd, int ch) {
+  return ch < hd ? Pos::ro(reinterpret_cast<const uint2 *>(row + ch)) : make_uint2(0u, 0u);
+}
+
 // ---- records (mlops_fbla.h) ---------------------------------------------------------------------
 // A lane's 2 * BITS words of K or V: fixed offsets from one per-lane base, warp-wide loads of 256 or 512 bytes. V: p = record + 16 lane (128-bit words),
 // p8 = record + 8 lane (3-bit low words). K by token: p = record + 16 t serves both halves' high words (+0, +256) and low words (+1024).
@@ -599,7 +604,7 @@ __device__ __forceinline__ void coarse_kernel_item(const Args &a, SmemCoarse<QG>
   for (int qi = 0; qi < QG; ++qi)  // this warp's q in shared memory
 #pragma unroll
     for (int hh = 0; hh < H; ++hh) {
-      const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * DT + D * hh) + lane);
+      const uint2 qw = row4<Pos>(a.q + (size_t)(row0() + qi) * a.hd, a.hd, D * hh + 4 * lane);
       float qf[4];
       bf16x4(qw.x, qw.y, qf);
       reinterpret_cast<float4 *>(sm.u.qs[warp][qi] + D * hh)[lane] =
@@ -817,7 +822,7 @@ __device__ __forceinline__ void coarse_kernel4_item(const Args &a, SmemCoarse4 &
   }
   WarpSlots4 &ws = sm.ws[warp];
   if (warp < QG) {  // the CTA's q
-    const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + warp) * D) + lane);
+    const uint2 qw = row4<Pos>(a.q + (size_t)(row0() + warp) * a.hd, a.hd, 4 * lane);
     float qf[4];
     bf16x4(qw.x, qw.y, qf);
     reinterpret_cast<float4 *>(sm.qs[warp])[lane] =
@@ -1044,7 +1049,7 @@ __device__ __forceinline__ void refine_kernel_item(const Args &a, SmemRefine<QG,
     for (int qi = 0; qi < QG; ++qi)
 #pragma unroll
       for (int hh = 0; hh < H; ++hh) {
-        const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + qi) * DT + D * hh) + lane);
+        const uint2 qw = row4<Pos>(a.q + (size_t)(row0() + qi) * a.hd, a.hd, D * hh + 4 * lane);
         float qf[4];
         bf16x4(qw.x, qw.y, qf);
         reinterpret_cast<float4 *>(sm.qs[qi] + D * hh)[lane] =
@@ -1212,7 +1217,7 @@ __device__ __forceinline__ void refine_kernel4_item(const Args &a, SmemRefine4St
   RefineSlots4 &ws = sm.ws[warp];
 
   if (warp < QG) {
-    const uint2 qw = Pos::ro(reinterpret_cast<const uint2 *>(a.q + (size_t)(row0() + warp) * D) + lane);
+    const uint2 qw = row4<Pos>(a.q + (size_t)(row0() + warp) * a.hd, a.hd, 4 * lane);
     float qf[4];
     bf16x4(qw.x, qw.y, qf);
     reinterpret_cast<float4 *>(sm.qs[warp])[lane] =
@@ -1369,7 +1374,7 @@ __device__ __forceinline__ void merge_kernel_item(const Args &a, SmemMerge &sm) 
     float s = 0.f, n = 0.f;
 #pragma unroll
     for (int w = 0; w < MG; ++w) { s += sm.o[w][ch]; n += sm.l[w]; }
-    a.out[(size_t)row * DT + col] = to_bf16(__fdividef(s, n));  // (a reciprocal and a multiply: n is far from 2^126)
+    if (col < a.hd) a.out[(size_t)row * a.hd + col] = to_bf16(__fdividef(s, n));  // (a reciprocal and a multiply: n is far from 2^126)
   }
 }
 // merge_kernel: coarse partials and corrections into the BF16 output

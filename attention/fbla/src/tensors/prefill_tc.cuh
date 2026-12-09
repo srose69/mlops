@@ -75,8 +75,8 @@ __device__ __forceinline__ void prefill_tc_item(const PrefillArgs &a, const uint
   });
   uint32_t q[2][16];
   {
-    const uint16_t *qh = a.q + (size_t)bq * a.count * D;
-    q_load<Pos>(q, qh + (size_t)min(max(pos[0] - n0, 0), a.count - 1) * D, qh + (size_t)min(max(pos[1] - n0, 0), a.count - 1) * D, t);
+    const uint16_t *qh = a.q + (size_t)bq * a.count * a.hd;
+    q_load<Pos>(q, qh + (size_t)min(max(pos[0] - n0, 0), a.count - 1) * a.hd, qh + (size_t)min(max(pos[1] - n0, 0), a.count - 1) * a.hd, t, a.hd);
   }
   float o[16][4], m[2] = {static_cast<float>(-INFINITY), static_cast<float>(-INFINITY)}, l[2] = {0.f, 0.f};
   unroll<16>([&](auto n) { unroll<4>([&](auto e) { o[n][e] = 0.f; }); });
@@ -84,7 +84,7 @@ __device__ __forceinline__ void prefill_tc_item(const PrefillArgs &a, const uint
   // ---- BF16 blocks (split piece 0): the sink's two (gb > 0), the own group's first and, if a row reaches it, second
   const int z = Pos::z(), nsplit = Pos::nz();
   if (z == 0) {
-    const size_t eh = (size_t)bh * G * D, ih = (size_t)bh * a.count * D;
+    const size_t eh = (size_t)bh * G * D, ih = (size_t)bh * a.count * a.hd;
     const uint16_t *sink_k = a.c.exact_sink_k + eh, *sink_v = a.c.exact_sink_v + eh;
     const uint16_t *open_k = a.c.exact_open_k + eh, *open_v = a.c.exact_open_v + eh;
     const uint16_t *in_k = a.k + ih, *in_v = a.v + ih;
@@ -96,11 +96,12 @@ __device__ __forceinline__ void prefill_tc_item(const PrefillArgs &a, const uint
       unroll<8>([&](auto k) {
         constexpr int X = decltype(k)::value >> 2;
         const int tk = (tid >> 4) + 16 * (decltype(k)::value & 3), pt = min(t0 + tk, n1 - 1);
-        const uint16_t *src = token_row(X ? sink_v : sink_k, X ? open_v : open_k, X ? in_v : in_k, n0, pt) + 8 * c;
+        const uint16_t *src = token_row(X ? sink_v : sink_k, X ? open_v : open_k, X ? in_v : in_k, n0, pt, a.hd) + 8 * c;
+        const bool has = token_has(n0, pt, a.hd, 8 * c);  // (the channels past hd: 0)
 #ifdef MLOPS_FBLA_TC80
-        cp_async16(smem_u32(sl8) + X * KT + bf_off(tk, c), src);
+        cp_async16_z(smem_u32(sl8) + X * KT + bf_off(tk, c), src, has);
 #else
-        *reinterpret_cast<uint4 *>(sl8 + X * KT + bf_off(tk, c)) = Pos::ro(reinterpret_cast<const uint4 *>(src));
+        *reinterpret_cast<uint4 *>(sl8 + X * KT + bf_off(tk, c)) = has ? Pos::ro(reinterpret_cast<const uint4 *>(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
       });
 #ifdef MLOPS_FBLA_TC80
@@ -205,7 +206,9 @@ __device__ __forceinline__ void prefill_tc_item(const PrefillArgs &a, const uint
     const int i = pos[r] - n0;
     if (nsplit == 1) {
       uint32_t *dst = reinterpret_cast<uint32_t *>(a.out + (size_t)bq * a.out_hs + (size_t)i * a.out_ts) + t;
-      unroll<16>([&](auto n) { dst[4 * n] = to_bf16(o[n][2 * r] * inv) | (uint32_t)to_bf16(o[n][2 * r + 1] * inv) << 16; });
+      unroll<16>([&](auto n) {
+        if (8 * decltype(n)::value + 2 * t < a.hd) dst[4 * n] = to_bf16(o[n][2 * r] * inv) | (uint32_t)to_bf16(o[n][2 * r + 1] * inv) << 16;
+      });
     } else {
       const size_t pr = ((size_t)z * Pos::ny() + bq) * a.count + i;  // [piece][q head][position]
       if (t == 0) part_ml[pr] = make_float2(m[r], l[r]);
@@ -249,10 +252,14 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
   });
   uint32_t q[H][2][16];  // q of the pair's 16 rows: q[hh][r][c] = the word of channels 128 hh + 8 c + 2 t, + 1 of row g + 8 r (the A fragments as they are)
   {
-    const uint16_t *qh = a.q + (size_t)bq * a.count * DT;
+    const uint16_t *qh = a.q + (size_t)bq * a.count * a.hd;
     unroll<2>([&](auto r) {
-      const uint32_t *row = reinterpret_cast<const uint32_t *>(qh + (size_t)min(max(pos[r] - n0, 0), a.count - 1) * DT) + t;
-      unroll<H>([&](auto hh) { unroll<16>([&](auto c) { q[hh][r][c] = Pos::ro(row + 64 * decltype(hh)::value + 4 * c); }); });
+      const uint32_t *row = reinterpret_cast<const uint32_t *>(qh + (size_t)min(max(pos[r] - n0, 0), a.count - 1) * a.hd) + t;
+      unroll<H>([&](auto hh) {
+        unroll<16>([&](auto c) {  // (the channels past hd: 0)
+          q[hh][r][c] = 128 * decltype(hh)::value + 8 * decltype(c)::value + 2 * t < a.hd ? Pos::ro(row + 64 * decltype(hh)::value + 4 * c) : 0u;
+        });
+      });
     });
   }
   float o[16][4], m[2] = {static_cast<float>(-INFINITY), static_cast<float>(-INFINITY)}, l[2] = {0.f, 0.f};
@@ -262,7 +269,7 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
   // are 4 tiles (the K and V regions), loaded by every thread, one block at a time; both warps of a pair do the scores, each the P V of its half
   const int z = Pos::z(), nsplit = Pos::nz();
   if (z == 0) {
-    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * DT;
+    const size_t eh = (size_t)bh * G * DT, ih = (size_t)bh * a.count * a.hd;
     const uint16_t *sink_k = a.c.exact_sink_k + eh, *sink_v = a.c.exact_sink_v + eh;
     const uint16_t *open_k = a.c.exact_open_k + eh, *open_v = a.c.exact_open_v + eh;
     const uint16_t *in_k = a.k + ih, *in_v = a.v + ih;
@@ -275,8 +282,8 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
         unroll<16>([&](auto k) {
           constexpr int X = decltype(k)::value >> 2, ISV = X >> 1, HH = X & 1;  // tile X: K of half 0, 1, V of half 0, 1
           const int tk = (tid >> 4) + 16 * (decltype(k)::value & 3), pt = min(t0 + tk, n1 - 1);
-          const uint16_t *src = token_row(ISV ? sink_v : sink_k, ISV ? open_v : open_k, ISV ? in_v : in_k, n0, pt) + 8 * c + 128 * HH;
-          cp_async16(s0 + (ISV ? OFF_V : OFF_K) + KT * HH + bf_off(tk, c), src);
+          const uint16_t *src = token_row(ISV ? sink_v : sink_k, ISV ? open_v : open_k, ISV ? in_v : in_k, n0, pt, a.hd) + 8 * c + 128 * HH;
+          cp_async16_z(s0 + (ISV ? OFF_V : OFF_K) + KT * HH + bf_off(tk, c), src, token_has(n0, pt, a.hd, 8 * c + 128 * HH));
         });
         cp_async_commit();
         cp_async_wait<0>();
@@ -405,7 +412,9 @@ __device__ __forceinline__ void prefill_tc_pair_item(const PrefillArgs &a, const
     const int i = pos[r] - n0;
     if (nsplit == 1) {
       uint32_t *dst = reinterpret_cast<uint32_t *>(a.out + (size_t)bq * a.out_hs + (size_t)i * a.out_ts + (size_t)rl * D) + t;
-      unroll<16>([&](auto n) { dst[4 * n] = to_bf16(o[n][2 * r] * inv) | (uint32_t)to_bf16(o[n][2 * r + 1] * inv) << 16; });
+      unroll<16>([&](auto n) {
+        if (128 * rl + 8 * decltype(n)::value + 2 * t < a.hd) dst[4 * n] = to_bf16(o[n][2 * r] * inv) | (uint32_t)to_bf16(o[n][2 * r + 1] * inv) << 16;
+      });
     } else {
       const size_t prow = ((size_t)z * Pos::ny() + bq) * a.count + i;  // [piece][q head][position]
       if (t == 0 && rl == 0) part_ml[prow] = make_float2(m[r], l[r]);  // (the same in the pair's two warps)
@@ -454,7 +463,7 @@ __device__ __forceinline__ void merge_item(const PrefillArgs &a, const float2 *p
   unroll<H>([&](auto hh) {
     uint32_t ow[4];
     unroll<4>([&](auto k) { ow[k] = to_bf16(acc[hh][2 * k] * inv) | (uint32_t)to_bf16(acc[hh][2 * k + 1] * inv) << 16; });
-    reinterpret_cast<uint4 *>(a.out + o0)[16 * decltype(hh)::value + c] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    if (128 * decltype(hh)::value + 8 * c < a.hd) reinterpret_cast<uint4 *>(a.out + o0)[16 * decltype(hh)::value + c] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
   });
 }
 template <int = 0>

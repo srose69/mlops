@@ -51,6 +51,7 @@ struct Args {
   int lstride;        // 0: one length for every batch row, 1: one per row
   FastDiv bdiv;       // / kv_heads: the batch row of a KV head
   int batch, q_heads, kv_heads, tokens, nblocks, nslices;  // nblocks, nslices: the scratch's layout
+  int hd;          // the head dimension of the caller's tensors (q, out): rows of hd channels, the channels past it are 0; hd <= MLOPS_FBLA_D
   int hs, gs;      // units (a group's records, metadata) between consecutive KV heads and groups
   int ctas, rctas; // coarse and refine CTAs per (batch, KV head)
   float scale_log2, log2_tau;
@@ -70,6 +71,7 @@ struct PrefillArgs {
   int64_t out_hs;         // elements between q heads of out (count * 128 by default)
   const int *length;  // null, or a length in device memory: the chunk starts at length[row * lstride] + n0
   int lstride;        // as Args (1 only for the one-token append and the QKV pass)
+  int hd;  // the head dimension of the caller's tensors (q, k, v, out): rows of hd channels, the channels past it are 0; hd <= MLOPS_FBLA_D
   int batch, q_heads, kv_heads, qg, n0, count;  // count: the chunk's tokens, or its ceiling when dcount is set
                                                 // (the buffers' stride between heads and rows)
   int hs, gs;  // units between consecutive KV heads and groups, as Args
