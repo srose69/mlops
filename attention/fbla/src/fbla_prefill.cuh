@@ -870,26 +870,16 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
 #endif
   const TcSplitLayout layout = TcSplitLayout::make(heads, a.count, nsplit);
   StreamWorkspace workspace(stream);
-#ifdef MLOPS_FBLA_WIDE_TC
-  const size_t qoff = nsplit > 1 ? (layout.bytes + 255) & ~size_t(255) : 0,
-               qbytes = (size_t)heads * tc::qpack_blocks(a.count) * H * 8 * 32 * sizeof(uint4);
-  {
-    const cudaError_t e = workspace.allocate(qoff + qbytes);
-    if (e != cudaSuccess) return e;
-  }
-  float2 *part_ml = workspace.get<float2>();
-  float *part_o = workspace.get<float>(layout.output_offset);
-  // q by lane first, then the attention (a head of H halves: CTAs of 4 pairs of warps, 64 rows)
-  const uint4 *qpack = workspace.get<uint4>(qoff);
-  tc::q_pack_kernel<><<<dim3((tc::qpack_blocks(a.count) + 7) / 8, heads * H), 256, 0, stream>>>(a, workspace.get<uint4>(qoff));
-  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(2 * nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o, qpack);
-#else
   if (nsplit > 1) {
     const cudaError_t e = workspace.allocate(layout.bytes);
     if (e != cudaSuccess) return e;
   }
   float2 *part_ml = workspace.get<float2>();
   float *part_o = workspace.get<float>(layout.output_offset);
+#ifdef MLOPS_FBLA_WIDE_TC
+  // (a head of H halves: CTAs of 4 pairs of warps, 64 rows)
+  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(2 * nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
+#else
   MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
 #endif
   cudaError_t status = cudaGetLastError();
