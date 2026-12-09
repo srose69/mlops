@@ -826,7 +826,9 @@ static int prefill_tc_smem() {
   static thread_local int cache[16];
   static const bool dp4a = getenv("MLOPS_FBLA_DP4A") && getenv("MLOPS_FBLA_DP4A")[0] == '1';
   int dev = 0;
-  if (dp4a || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+  // A head of more than one half of 128 channels: the tensor-core kernel's images, slots and registers are those of 128 channels; its prefill runs on the
+  // DP4A kernel on every card (fbla_prefill.cuh, stream_kernel) until the tensor-core one is generalized
+  if (H > 1 || dp4a || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
   if (!cache[dev]) {
     int major = 0, minor = 0, optin = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);

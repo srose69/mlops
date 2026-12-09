@@ -23,6 +23,9 @@ namespace mlops_fbla_detail {
 // is the (j H + h)-th of the group's, the group's metadata are H KiB (half h at h KiB), a BF16 row is DT channels.
 constexpr int D = 128, DT = MLOPS_FBLA_D, H = DT / D, G = 128, S = 16, SBG = G / S, W = 8;
 static_assert(DT % D == 0 && DT >= D, "mlops_fbla: the head dimension is a multiple of 128 (a smaller one is padded to 128 by the caller)");
+// (the decode kernels' per-warp slots and merge buffers grow with H: at 384 and 512 channels they pass the 48 KB of shared memory of a block on the
+// architectures without larger ones; the V affine of the slots could move to registers to lift this)
+static_assert(DT <= 256, "mlops_fbla: head dimensions of 128 and 256 are built (see the shared memory of SmemCoarse)");
 constexpr int SLICE = 1024, MAX_SLICES = 4096;  // select pass: sub-blocks per slice; tokens <= 2^26
 // CTAs per SM the decode kernels' registers are planned for: a head of one half keeps 128 registers; the codes and accumulators of each further half
 // of the head need more (with 128 they spill).
