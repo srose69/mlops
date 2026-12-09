@@ -23,10 +23,12 @@ constexpr int SLOT = TGB;
 constexpr int SLOT = KT + VT;  // (sm_75: 64 KiB a block)
 #endif
 // the dynamic shared memory of the specialization compiled for virtual architecture ptx (x 10)
-#if MLOPS_FBLA_D > 128
-// A head of more than one half: a slot is the K of every half and the CTA's half's V (KM and VM are read from the image in global memory: the two slots
-// then fit the 99 KB of sm_86 / sm_89 for two halves). sm_80+ only (the owner warps' cp.async).
-constexpr int SLOTW = H * KT + VT;
+#ifdef MLOPS_FBLA_WIDE_TC
+// A head of more than one half: a slot is the K of every half, the CTA's half's V and the next group's KM of every half (VM is read from the image in
+// global memory: the two slots then fit the 99 KB of sm_86 / sm_89 for two halves, exactly: 101376 bytes). sm_80+ only (the owner warps' cp.async).
+constexpr int SLOTW = H * KT + VT + H * KMB;
+// the blocks of 16 positions of the packed q of a chunk of at most `count` rows (q_pack_item)
+__host__ __device__ constexpr int qpack_blocks(int count) { return count / 16 + 9; }
 __host__ __device__ constexpr int smem_bytes(int ptx) { return ptx >= 80 ? 2 * SLOTW : 0; }
 #else
 __host__ __device__ constexpr int smem_bytes(int ptx) { return 2 * (ptx >= 80 ? TGB : KT + VT); }
@@ -222,10 +224,11 @@ __global__ void __launch_bounds__(THREADS, 1) prefill_tc_kernel(const PrefillArg
 #endif
 }
 
-#if MLOPS_FBLA_D > 128
+#ifdef MLOPS_FBLA_WIDE_TC
 #ifdef MLOPS_FBLA_TC80
-// One warp copies the group image's K of every half and the V of the CTA's half oh (imgs: the first half's image of the group) into the slot, one commit
-__device__ __forceinline__ void copy_group_w(uint32_t slot, const uint8_t *img, int oh, int lane) {
+// One warp copies the group image's K of every half and the V of the CTA's half oh (img: the first half's image of the group), and the KM of every half of
+// the next group (nxt; null: none) into the slot, one commit
+__device__ __forceinline__ void copy_group_w(uint32_t slot, const uint8_t *img, const uint8_t *nxt, int oh, int lane) {
   const uint32_t d = slot + 16 * lane;
   unroll<H>([&](auto hh) {
     const uint8_t *s = img + (size_t)decltype(hh)::value * TGB + 16 * lane;
@@ -233,6 +236,12 @@ __device__ __forceinline__ void copy_group_w(uint32_t slot, const uint8_t *img, 
   });
   const uint8_t *sv = img + (size_t)oh * TGB + O_V + 16 * lane;
   unroll<VT / 512>([&](auto k) { cp_async16<H * KT + 512 * decltype(k)::value, 512 * decltype(k)::value>(d, sv); });
+  if (nxt)
+    unroll<H>([&](auto hh) {
+      const uint8_t *sk = nxt + (size_t)decltype(hh)::value * TGB + O_KM + 16 * lane;
+      cp_async16<H * KT + VT + KMB * decltype(hh)::value>(d, sk);
+      if (lane < 16) cp_async16<H * KT + VT + KMB * decltype(hh)::value + 512>(d, sk + 512);
+    });
   cp_async_commit();
 }
 #endif
@@ -242,7 +251,7 @@ __device__ __forceinline__ void copy_group_w(uint32_t slot, const uint8_t *img, 
 // tiles: group g of KV head bh at tiles + bh hstep + (g - toff) gstep, the halves' images one after the other (TGB each).
 template <int GQA, class Pos = Grid>
 __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff,
-                                                     float2 *part_ml, float *part_o, uint8_t *smem) {
+                                                     float2 *part_ml, float *part_o, const uint4 *qpack, uint8_t *smem) {
 #ifdef MLOPS_FBLA_TC80
   const int tid = Pos::tid(), lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t = lane & 3;
   const int by = Pos::y(), bq = by / H, oh = by - bq * H, nheads = Pos::ny() / H;
@@ -259,11 +268,8 @@ __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const
     pos[r] = gb * G + 16 * warp + g8 + 8 * r;
     valid[r] = pos[r] >= n0 && pos[r] < n1;
   });
-  const uint32_t *qrow[2];  // row g + 8 r of q at word t: the words of every use are read from here
-  {
-    const uint16_t *qh = a.q + (size_t)bq * a.count * DT;
-    unroll<2>([&](auto r) { qrow[r] = reinterpret_cast<const uint32_t *>(qh + (size_t)min(max(pos[r] - n0, 0), a.count - 1) * DT) + t; });
-  }
+  // q of the warp's 16 rows, packed by lane (q_pack_item): the words of every use are read from here
+  const uint4 *qv = qpack + (((size_t)bq * qpack_blocks(a.count) + Pos::x() * 8 + warp) * H) * 8 * 32 + lane;
   float o[16][4], m[2] = {static_cast<float>(-INFINITY), static_cast<float>(-INFINITY)}, l[2] = {0.f, 0.f};
   unroll<16>([&](auto n) { unroll<4>([&](auto e) { o[n][e] = 0.f; }); });
 
@@ -298,7 +304,7 @@ __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const
       unroll<2>([&](auto r) { tlim[r] = (valid[r] ? (nb < nsink ? INT_MAX / 2 : pos[r]) : -1) - t0; });
       if (__any_sync(FULL, tlim[0] >= 0 || tlim[1] >= 0)) {
         float s[8][4], mb[2], sp[2], w[2];
-        exact_scores_w<Pos>(s, qrow, s0 + SLOTW * (nb & 1), lane);
+        exact_scores_w<Pos>(s, qv, s0 + SLOTW * (nb & 1), lane);
         exact_p(s, sl, tlim, t, mb, sp);
         exact_weight(mb, sp, m, l, o, w);
         exact_pv(o, s, s0 + SLOTW * (nb & 1) + H * KT, w, lane);
@@ -313,18 +319,17 @@ __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const
     const uint8_t *img0 = tiles + bh * hstep + (1 + i0 - toff) * gstep;
     const uint32_t ko = k_lane_off(lane), vo = v_lane_off(lane);
     const bool on[2] = {valid[0], valid[1]};
-    if (warp < min(ng, 2)) copy_group_w(s0 + SLOTW * warp, img0 + warp * gstep, oh, lane);
-    auto meta_pf = [&](int jk, int jv) {  // KM of every half of group jk, VM of the CTA's half of jv into L1 (6 lines a half + 4)
-      if (jk < ng && lane < 6 * H) prefetch_l1(img0 + jk * gstep + (lane / 6) * TGB + O_KM + 128 * (lane % 6));
-      else if (jv < ng && lane >= 6 * H && lane < 6 * H + 4) prefetch_l1(img0 + jv * gstep + (size_t)oh * TGB + O_VM + 128 * (lane - 6 * H));
+    if (warp < min(ng, 2)) copy_group_w(s0 + SLOTW * warp, img0 + warp * gstep, warp + 1 < ng ? img0 + (warp + 1) * gstep : nullptr, oh, lane);
+    auto meta_pf = [&](int jv) {  // VM of the CTA's half of group jv into L1 (4 lines)
+      if (jv < ng && lane < 4) prefetch_l1(img0 + jv * gstep + (size_t)oh * TGB + O_VM + 128 * lane);
     };
-    meta_pf(1, 0);
+    meta_pf(0);
     uint32_t qa[H][4][4];
     float sq[2], qb[2];
     {
       const uint8_t *km0[H];
       unroll<H>([&](auto hh) { km0[hh] = img0 + (size_t)decltype(hh)::value * TGB + O_KM + 48 * t; });
-      quantize_w<Pos>(qrow, km0, sl, qa, sq, qb);
+      quantize_w<Pos, false>(qv, km0, sl, qa, sq, qb);
     }
     for (int j = 0; j < ng; ++j) {
       const uint8_t *im = img0 + j * gstep;
@@ -336,17 +341,16 @@ __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const
       } else {
         bar_sync<64>(ready_id(warp, j));
       }
-      const uint8_t *nx = j + 1 < ng ? im + gstep : im;  // (the last group's next q-hat is not used)
-      const uint8_t *kmn[H];
-      unroll<H>([&](auto hh) { kmn[hh] = nx + (size_t)decltype(hh)::value * TGB + O_KM + 48 * t; });
+      const uint8_t *kmn[H];  // the next group's KM, in this slot (stale at the last group: its next q-hat is not used)
+      unroll<H>([&](auto hh) { kmn[hh] = smem + SLOTW * (j & 1) + H * KT + VT + KMB * decltype(hh)::value + 48 * t; });
       const uint8_t *vmj = im + (size_t)oh * TGB + O_VM + 16 * t;
-      meta_pf(j + 2, j + 1);
-      closed_group_w<Pos>(o, m, l, qrow, sl, kmn, vmj, kt, kt + H * KT, ko, vo, on, qa, sq, qb);
+      meta_pf(j + 1);
+      closed_group_w<Pos>(o, m, l, qv, sl, kmn, vmj, kt, kt + H * KT, ko, vo, on, qa, sq, qb);
       if (j + 2 < ng) {
         const uint32_t e = BAR_EMPTY + (j & 1);
         if (warp == ((j + 2) & 7)) {
           bar_sync<THREADS>(e);
-          copy_group_w(kt, im + 2 * gstep, oh, lane);
+          copy_group_w(kt, im + 2 * gstep, j + 3 < ng ? im + 3 * gstep : nullptr, oh, lane);
         } else if (warp == (j & 7)) {
           bar_sync<THREADS>(e);
         } else {
@@ -375,13 +379,40 @@ __device__ __forceinline__ void prefill_tc_wide_item(const PrefillArgs &a, const
 }
 template <int GQA>
 __global__ void __launch_bounds__(THREADS, 1) prefill_tc_wide_kernel(const PrefillArgs a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff,
-                                                                     float2 *part_ml, float *part_o) {
+                                                                     float2 *part_ml, float *part_o, const uint4 *qpack) {
 #ifdef MLOPS_FBLA_TC80
   extern __shared__ __align__(128) uint8_t smem[];
-  prefill_tc_wide_item<GQA, Grid>(a, tiles, hstep, gstep, toff, part_ml, part_o, smem);
+  prefill_tc_wide_item<GQA, Grid>(a, tiles, hstep, gstep, toff, part_ml, part_o, qpack, smem);
 #endif
 }
-#endif  // MLOPS_FBLA_D > 128
+
+// q for the wide kernel, packed by lane: block pbi of 16 positions from the first group of the chunk ((n0 / G) G + 16 pbi ..), half hh: the uint4 number
+// (4 r + m) 32 + lane holds the words 4 m .. + 3 of row g + 8 r at word t (what lane (g, t) of a warp needs of its rows: fn.cuh); rows outside the chunk are 0.
+// Layout [q head][block][half][8][32] uint4; the item of the CTA of a warp w in group x reads block 8 x + w.
+template <class Pos = Grid>
+__device__ __forceinline__ void q_pack_item(const PrefillArgs &a, uint4 *out) {
+  const int bq = Pos::y() / H, hh = Pos::y() - bq * H, lane = Pos::tid() & 31, g = lane >> 2, t = lane & 3;
+  const int nb = qpack_blocks(a.count), pbi = Pos::x() * 8 + (Pos::tid() >> 5);
+  if (pbi >= nb) return;
+  const int n0 = n0_of<Pos>(a), cnt = count_of<Pos>(a);
+  const uint16_t *qh = a.q + (size_t)bq * a.count * DT;
+  uint32_t w[2][16];
+  unroll<2>([&](auto r) {
+    const int i = (n0 / G) * G + 16 * pbi + g + 8 * r - n0;
+    const bool in = i >= 0 && i < cnt;
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(qh + (size_t)(in ? i : 0) * DT) + 64 * hh + t;
+    unroll<16>([&](auto c) { w[r][c] = in ? InputLoad<Pos>::get(src + 4 * c) : 0u; });
+  });
+  uint4 *dst = out + (((size_t)bq * nb + pbi) * H + hh) * 8 * 32 + lane;
+  unroll<2>([&](auto r) {
+    unroll<4>([&](auto m) {
+      dst[(4 * r + m) * 32] = make_uint4(w[r][4 * m], w[r][4 * m + 1], w[r][4 * m + 2], w[r][4 * m + 3]);
+    });
+  });
+}
+template <int = 0>
+__global__ void __launch_bounds__(256) q_pack_kernel(const PrefillArgs a, uint4 *out) { q_pack_item<Grid>(a, out); }
+#endif  // MLOPS_FBLA_WIDE_TC
 
 // Split pieces merged: o = sum_s w_s o_s / sum_s w_s, w_s = l_s 2^(m_s - M); 8 channels a thread, nsplit <= 8
 template <class Pos = Grid>

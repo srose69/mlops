@@ -442,20 +442,21 @@ __device__ __forceinline__ void exact_pv(float (&o)[16][4], const float (&p)[8][
 // The scores of the halves add before the softmax, so the K of every half is read for a group's QK: the int8 mma accumulate over the halves into the same
 // accumulators (one q-hat scale for the whole head: the maximum of |q step_K| is over all its channels), one P, one weight. PV and the fold are the half's
 // own (the CTA's output half oh): o stays [16][4]. q is not kept in registers (the kernel of 128 channels is at 254 of them): its words are read where
-// the quantization and the BF16 blocks use them, from L1 / L2. qrow[r]: row g + 8 r of the CTA's q at word t; word c (channels 8 c + 2 t, + 1 of the half,
-// c < 16) of half hh at 64 hh + 4 c.
+// the quantization and the BF16 blocks use them, from L1 / L2, packed lane by lane (q_pack_item): qv = the warp's 16 rows' block + lane; its uint4 number
+// (hh 8 + 4 r + c / 4) 32 is the words c = 4 (c / 4) .. + 3 (channels 8 c + 2 t, + 1 of the half hh) of row g + 8 r: a warp reads 512 contiguous bytes.
+template <int I> __device__ __forceinline__ uint32_t comp(const uint4 &v) { return I == 0 ? v.x : I == 1 ? v.y : I == 2 ? v.z : v.w; }
 
 // Pass 1 of half HH, k step KS: max|z| (am) and q . base (qp); km[HH] = KM of the half + 48 t.  As quant_p1, the q words from memory (the address carries the
 // step's dependency zk like the metadata loads: the loads of a step do not start before the previous step's).
 template <int HH, int KS, class Pos, bool Shared>
-__device__ __forceinline__ void quant_p1w(const uint32_t *const (&qrow)[2], const uint8_t *(&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
+__device__ __forceinline__ void quant_p1w(const uint4 *qv, const uint8_t *(&km)[H], int &zk, float (&am)[2], float (&qp)[2][2]) {
   km[HH] += zk;
   const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16),
               bw = meta128<Pos, Shared>(km[HH] + 192 * KS + 32);
   const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}, b[4] = {bw.x, bw.y, bw.z, bw.w};
   unroll<2>([&](auto r) {
-    uint32_t w[4];
-    unroll<4>([&](auto j) { w[j] = Pos::ro(qrow[r] + zk + 64 * HH + 4 * (4 * KS + decltype(j)::value)); });
+    const uint4 qq = Pos::ro(qv + zk + (HH * 8 + 4 * decltype(r)::value + KS) * 32);
+    const uint32_t w[4] = {qq.x, qq.y, qq.z, qq.w};
     float az[8];
     unroll<4>([&](auto j) {
       unroll<2>([&](auto e) {
@@ -471,12 +472,13 @@ __device__ __forceinline__ void quant_p1w(const uint32_t *const (&qrow)[2], cons
 }
 // Pass 2: the s8 A fragment of half HH, k step KS (z recomputed), qa[2 h + r] = row r's bytes of channels j = 2 h, 2 h + 1
 template <int HH, int KS, class Pos, bool Shared>
-__device__ __forceinline__ void quant_p2w(const uint32_t *const (&qrow)[2], const uint8_t *(&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
+__device__ __forceinline__ void quant_p2w(const uint4 *qv, const uint8_t *(&km)[H], int &zk, const float (&rq)[2], uint32_t (&qa)[4]) {
   km[HH] += zk;
   const uint4 s0 = meta128<Pos, Shared>(km[HH] + 192 * KS), s1 = meta128<Pos, Shared>(km[HH] + 192 * KS + 16);
   const uint32_t st[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-  uint32_t w[2][4];
-  unroll<2>([&](auto r) { unroll<4>([&](auto j) { w[r][j] = Pos::ro(qrow[r] + zk + 64 * HH + 4 * (4 * KS + decltype(j)::value)); }); });
+  uint4 qq[2];
+  unroll<2>([&](auto r) { qq[r] = Pos::ro(qv + zk + (HH * 8 + 4 * decltype(r)::value + KS) * 32); });
+  const uint32_t w[2][4] = {{qq[0].x, qq[0].y, qq[0].z, qq[0].w}, {qq[1].x, qq[1].y, qq[1].z, qq[1].w}};
   unroll<2>([&](auto h) {
     unroll<2>([&](auto r) {
       uint32_t bq[4];
@@ -491,17 +493,17 @@ __device__ __forceinline__ void quant_p2w(const uint32_t *const (&qrow)[2], cons
   zk = zero_of(qa[0] | qa[1] | qa[2] | qa[3]);
 }
 // q-hat of the whole head (the first group's): km0[hh] = the half's KM + 48 t
-template <class Pos>
-__device__ __forceinline__ void quantize_w(const uint32_t *const (&qrow)[2], const uint8_t *const (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
+template <class Pos, bool Shared>
+__device__ __forceinline__ void quantize_w(const uint4 *qv, const uint8_t *const (&km0)[H], float sl, uint32_t (&qa)[H][4][4],
                                            float (&sq)[2], float (&qb)[2]) {
   const uint8_t *km[H];
   unroll<H>([&](auto hh) { km[hh] = km0[hh]; });
   float qp[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, am[2] = {0.f, 0.f}, rq[2];
   int zk = 0;
-  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1w<decltype(hh)::value, decltype(ks)::value, Pos, false>(qrow, km, zk, am, qp); }); });
+  unroll<H>([&](auto hh) { unroll<4>([&](auto ks) { quant_p1w<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(qv, km, zk, am, qp); }); });
   quant_scale(zk, sl, am, qp, rq, sq, qb);
   unroll<H>([&](auto hh) {
-    unroll<4>([&](auto ks) { quant_p2w<decltype(hh)::value, decltype(ks)::value, Pos, false>(qrow, km, zk, rq, qa[hh][ks]); });
+    unroll<4>([&](auto ks) { quant_p2w<decltype(hh)::value, decltype(ks)::value, Pos, Shared>(qv, km, zk, rq, qa[hh][ks]); });
   });
 }
 
@@ -554,10 +556,30 @@ __device__ __forceinline__ void qk_group_w(uint32_t (&acc)[2][8][4], const uint3
   });
 }
 
+// L1 prefetch of the q words the step T of a group's quantization will read (qbase: the warp's block start; 8 lanes cover the 2 x 4 lines of a half's
+// 2 quads): the q of the CTA is larger than the L1 the slots leave, so a read in the chain of quantization steps would wait for L2
+#ifndef MLOPS_FBLA_PFD
+#define MLOPS_FBLA_PFD 2
+#endif
+constexpr int PFD = MLOPS_FBLA_PFD;  // steps ahead
+template <int T>
+__device__ __forceinline__ void prefetch_q_step(const char *qbase, int lane) {
+  if constexpr (T != 4) {
+    if (lane < 8) {
+      constexpr int KS = T < 4 ? T : T - 5;
+      unroll<H>([&](auto hh) {
+        const char *b = qbase + ((size_t)(decltype(hh)::value * 8 + 4 * (lane >> 2)) * 32) * 16 + 128 * (lane & 3);
+        prefetch_l1(b + (size_t)KS * 32 * 16);
+        if constexpr (T == 7) prefetch_l1(b + (size_t)3 * 32 * 16);
+      });
+    }
+  }
+}
+
 // closed_group over the head: kt: the slot's K of every half (half hh at + KT hh), vt: the CTA's half's V (the slot's, after the K), vm = its VM + 16 t,
 // kmn[hh] = the next group's KM of half hh + 48 t (global: a slot has no room for them). qa, sq, qb in this group's, out the next one's.
 template <class Pos>
-__device__ __forceinline__ void closed_group_w(float (&o)[16][4], float (&m)[2], float (&l)[2], const uint32_t *const (&qrow)[2], float sl,
+__device__ __forceinline__ void closed_group_w(float (&o)[16][4], float (&m)[2], float (&l)[2], const uint4 *qv, float sl,
                                                const uint8_t *const (&kmn)[H], const uint8_t *vm, uint32_t kt, uint32_t vt, uint32_t ko, uint32_t vo,
                                                const bool (&on)[2], uint32_t (&qa)[H][4][4], float (&sq)[2], float (&qb)[2]) {
   uint32_t acc[2][8][4], mx[2], pa[4][4], rs[4];
@@ -575,26 +597,29 @@ __device__ __forceinline__ void closed_group_w(float (&o)[16][4], float (&m)[2],
   int zk = 0;
   const uint8_t *km[H];
   unroll<H>([&](auto hh) { km[hh] = kmn[hh]; });
+  const int lane = Pos::tid() & 31;
+  const char *qbase = reinterpret_cast<const char *>(qv) - 16 * lane;
   pv_group<Pos, false>(o, pa, w, ws, vt, vo, vm, [&](auto cb) {
     constexpr int CB = decltype(cb)::value;
-    if constexpr (CB < 4) unroll<H>([&](auto hh) { quant_p1w<decltype(hh)::value, CB, Pos, false>(qrow, km, zk, am, qp); });
+    prefetch_q_step<(CB + PFD) & 7>(qbase, lane);  // the steps repeat every group
+    if constexpr (CB < 4) unroll<H>([&](auto hh) { quant_p1w<decltype(hh)::value, CB, Pos, true>(qv, km, zk, am, qp); });
     if constexpr (CB == 4) quant_scale(zk, sl, am, qp, rq, sq, qb);
-    if constexpr (CB >= 5) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, CB - 5, Pos, false>(qrow, km, zk, rq, qa[hh][CB - 5]); });
-    if constexpr (CB == 7) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, 3, Pos, false>(qrow, km, zk, rq, qa[hh][3]); });
+    if constexpr (CB >= 5) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, CB - 5, Pos, true>(qv, km, zk, rq, qa[hh][CB - 5]); });
+    if constexpr (CB == 7) unroll<H>([&](auto hh) { quant_p2w<decltype(hh)::value, 3, Pos, true>(qv, km, zk, rq, qa[hh][3]); });
   });
 }
 
 // The BF16 blocks' scores over the head: the halves' K tiles at kx + KT hh (64 tokens x 256 B each), q from memory
 template <class Pos>
-__device__ __forceinline__ void exact_scores_w(float (&s)[8][4], const uint32_t *const (&qrow)[2], uint32_t kx, int lane) {
+__device__ __forceinline__ void exact_scores_w(float (&s)[8][4], const uint4 *qv, uint32_t kx, int lane) {
   const int rm = lane & 7, mi = lane >> 3;
   const uint32_t lo = bf_off(8 * (mi >> 1) + rm, mi & 1);
   unroll<8>([&](auto j) { unroll<4>([&](auto e) { s[j][e] = 0.f; }); });
   unroll<H>([&](auto hh) {
     unroll<8>([&](auto kk) {
       constexpr int HH = decltype(hh)::value, KK = decltype(kk)::value;
-      const uint32_t a[4] = {Pos::ro(qrow[0] + 64 * HH + 8 * KK), Pos::ro(qrow[1] + 64 * HH + 8 * KK), Pos::ro(qrow[0] + 64 * HH + 8 * KK + 4),
-                             Pos::ro(qrow[1] + 64 * HH + 8 * KK + 4)};
+      const uint4 q0 = Pos::ro(qv + (HH * 8 + KK / 2) * 32), q1 = Pos::ro(qv + (HH * 8 + 4 + KK / 2) * 32);  // the words 2 KK, 2 KK + 1 of both rows
+      const uint32_t a[4] = {comp<2 * (KK & 1)>(q0), comp<2 * (KK & 1)>(q1), comp<2 * (KK & 1) + 1>(q0), comp<2 * (KK & 1) + 1>(q1)};
       unroll<4>([&](auto np) {
         constexpr int NP = decltype(np)::value;
         uint32_t b[4];

@@ -819,7 +819,7 @@ class StreamWorkspace {
 cudaError_t launch_tc_attention(const PrefillArgs &a, const uint8_t *tiles, size_t hstep, size_t gstep, int toff, int groups,
                                 int nblk, cudaStream_t stream);
 // the tensor-core attention kernel of this head dimension (a head of H halves has its own: tensors/prefill_tc.cuh)
-#if MLOPS_FBLA_D > 128
+#ifdef MLOPS_FBLA_WIDE_TC
 #define MLOPS_FBLA_TC_KERNEL(g) tc::prefill_tc_wide_kernel<g>
 #else
 #define MLOPS_FBLA_TC_KERNEL(g) tc::prefill_tc_kernel<g>
@@ -866,14 +866,28 @@ template <int GQA> static cudaError_t tc_attention(const PrefillArgs &a, const u
   const int nsplit = tc_split_count(nblk, heads, groups, sms);
   const TcSplitLayout layout = TcSplitLayout::make(heads, a.count, nsplit);
   StreamWorkspace workspace(stream);
+#ifdef MLOPS_FBLA_WIDE_TC
+  const size_t qoff = nsplit > 1 ? (layout.bytes + 255) & ~size_t(255) : 0,
+               qbytes = (size_t)heads * tc::qpack_blocks(a.count) * H * 8 * 32 * sizeof(uint4);
+  {
+    const cudaError_t e = workspace.allocate(qoff + qbytes);
+    if (e != cudaSuccess) return e;
+  }
+  float2 *part_ml = workspace.get<float2>();
+  float *part_o = workspace.get<float>(layout.output_offset);
+  // q by lane first, then the attention (a head of H halves: H CTAs a q head, one per output half; blockIdx.y = q head H + half)
+  const uint4 *qpack = workspace.get<uint4>(qoff);
+  tc::q_pack_kernel<><<<dim3((tc::qpack_blocks(a.count) + 7) / 8, heads * H), 256, 0, stream>>>(a, workspace.get<uint4>(qoff));
+  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads * H, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o, qpack);
+#else
   if (nsplit > 1) {
     const cudaError_t e = workspace.allocate(layout.bytes);
     if (e != cudaSuccess) return e;
   }
   float2 *part_ml = workspace.get<float2>();
   float *part_o = workspace.get<float>(layout.output_offset);
-  // (a head of H halves: H CTAs a q head, one per output half; blockIdx.y = q head H + half)
-  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads * H, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
+  MLOPS_FBLA_TC_KERNEL(GQA)<<<dim3(nblk, heads, nsplit), tc::THREADS, smem, stream>>>(a, tiles, hstep, gstep, toff, part_ml, part_o);
+#endif
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return workspace.finish(status);
   if (nsplit > 1) {
@@ -998,7 +1012,7 @@ bool finish_item_of(int heads, const PrefillArgs &a, mlops_fbla_items &p) {
 }
 int tc_item_of(const PrefillArgs &a, int nblk, int groups, const uint8_t *tiles, size_t hstep, size_t gstep, mlops_fbla_items &tc,
                mlops_fbla_items &merge) {
-#if MLOPS_FBLA_D > 128
+#ifdef MLOPS_FBLA_WIDE_TC
   (void)a; (void)nblk; (void)groups; (void)tiles; (void)hstep; (void)gstep; (void)tc; (void)merge;
   return -1;  // (the executor's items of the tensor-core pass are those of 128 channels)
 }
