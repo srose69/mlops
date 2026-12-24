@@ -22,7 +22,7 @@ namespace mlops_fbla_detail {
 // the softmax: the scores of the halves add before it, its weights apply to every V half. The halves lie side by side: the record of sub-block j of half h
 // is the (j H + h)-th of the group's, the group's metadata are H KiB (half h at h KiB), a BF16 row is DT channels.
 constexpr int D = 128, DT = MLOPS_FBLA_D, H = DT / D, G = 128, S = 16, SBG = G / S, W = 8;
-static_assert(DT % D == 0 && DT >= D, "mlops_fbla: the head dimension is a multiple of 128 (a smaller one is padded to 128 by the caller)");
+static_assert(DT % D == 0 && DT >= D, "mlops_fbla: the dimension of a build is a multiple of 128 (a head below it is a head_dim of the config: its rows have fewer channels, the cache's past it are 0)");
 // (the decode kernels' per-warp slots and merge buffers grow with H: at 384 and 512 channels they pass the 48 KB of shared memory of a block on the
 // architectures without larger ones; the V affine of the slots could move to registers to lift this)
 static_assert(DT <= 256, "mlops_fbla: head dimensions of 128 and 256 are built (see the shared memory of SmemCoarse)");

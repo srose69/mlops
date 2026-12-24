@@ -26,7 +26,9 @@ typedef struct CUstream_st *cudaStream_t;
 extern "C" {
 #endif
 
+/* MLOPS_FBLA_HEAD_DIM: the format's unit, a half of a head (128 channels) and the default head dimension; a head of other channels is mlops_fbla_config.head_dim. */
 enum { MLOPS_FBLA_HEAD_DIM = 128, MLOPS_FBLA_GROUP = 128, MLOPS_FBLA_SUBBLOCK = 16 };
+#define MLOPS_FBLA_HAS_HEAD_DIM 1 /* the header has mlops_fbla_config.head_dim and mlops_fbla_head_dim_supported (a caller that builds against older ones tests it) */
 
 /* Format. Every element of a closed group has a 6-bit code c, x = base + c * step (base = the group's channel minimum rounded down, step = range fl(1/63)
  * rounded up, both BF16; c = rint((x - base) fl(1/step))). The code is stored as two planes, the coarse plane (the top CB bits) and the fine plane (the low FB

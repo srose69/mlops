@@ -49,18 +49,18 @@ y1 = decode(q1[:, :, 0], cache, tau=1e-4)        # more refinement
 cache = encode(k_all, v_all, mode="3+3", capacity=65536)  # or a cache from dense K / V
 ```
 
-* **`encode(k, v, mode="3+3", capacity=None)`** takes BF16 `[batch, kv_heads, tokens, 128]` tensors and
+* **`encode(k, v, mode="3+3", capacity=None)`** takes BF16 `[batch, kv_heads, tokens, head_dim]` tensors (128 by default, see [Head dimensions](#head-dimensions)) and
   produces the documented packed cache. `mode` is `"3+3"` or `"4+2"`. `capacity` fixes the per-head strides
   for a growing cache; an inference engine normally writes this layout directly instead of repacking a dense
   cache.
-* **`append(cache, k, v)`** adds `[batch, kv_heads, n, 128]` tokens in place, up to `capacity`. A full open group
+* **`append(cache, k, v)`** adds `[batch, kv_heads, n, head_dim]` tokens in place, up to `capacity`. A full open group
   is quantized when the next token arrives, exactly as `encode` would; the result decodes bit-for-bit like a
   fresh `encode` of the same tokens.
-* **`decode(q, cache, scale=0, tau=0)`** takes one BF16 query per query head, `[batch, q_heads, 128]`, with
-  `q_heads / kv_heads` equal to 1, 2 or 4. Zero scale means `1 / sqrt(128)`; zero tau selects the mode's
+* **`decode(q, cache, scale=0, tau=0)`** takes one BF16 query per query head, `[batch, q_heads, head_dim]`
+  (`q_heads` a multiple of `kv_heads`). Zero scale means `1 / sqrt(head_dim)`; zero tau selects the mode's
   default. Scratch is allocated once per device and number of KV heads, then reused.
-* **`empty(batch, kv_heads, capacity, mode="3+3")`** is a zero-filled cache of 0 tokens. On the GPUs whose
-  prefill runs on tensor cores it also holds the closed groups' attention images (34 KB per group and KV head,
+* **`empty(batch, kv_heads, capacity, mode="3+3", device="cuda", head_dim=128)`** is a zero-filled cache of 0 tokens. On the GPUs whose
+  prefill runs on tensor cores it also holds the closed groups' attention images (34 KB per group and KV head and half of the head,
   `cache.images`), so that a chunked prefill builds each group's image once; the cache is otherwise the
   documented packed layout.
 * **`prefill(q, k, v, cache, scale=0)`** appends the chunk's K / V like `append` and returns the causal
@@ -175,13 +175,21 @@ problem, while exit 77 means no stale read was observed on that run and establis
 
 ## Head dimensions
 
-The format's unit is a half of 128 channels. A head of 256 channels is two halves that share the softmax: a group's
-records are `k` of each sub-block's (the record of sub-block j, half h is the (j k + h)-th), its metadata `k` KiB,
-the BF16 rows are `head_dim` channels. q is quantized per half; the scores of the halves add before the softmax and
-its weights apply to the V of every half. `mlops_fbla_config.head_dim` (0 is 128) selects the implementation; the
-library has the dimensions of `DIMS` (default `128`; `make lib DIMS="128 256"`), `mlops_fbla_head_dim_supported`
-tells which. A smaller head is padded with zero channels by the caller (the cache grows with the padding; 64 and 80 to
-128, 192 to 256); `scale` is the model's (the default `1 / sqrt(head_dim)` is for the dimension built).
+The format's unit is a half of 128 channels. A head of 256 channels is two halves that share the softmax: a group's records are `k` of each sub-block's (the record of
+sub-block j, half h is the (j k + h)-th), its metadata `k` KiB (half h at h KiB), the windows (sink, open group) hold the build's channels a row. q is quantized per
+half; the scores of the halves add before the softmax and its weights apply to the V of every half. (The tensor-core prefill of 256 channels quantizes q once for the
+whole head: its outputs agree with the decode's within the format's error, not bit for bit.)
+
+`mlops_fbla_config.head_dim` is the channels of the rows of q, k, v and the output (0 is 128). The library has the dimensions of `DIMS` (default `128`;
+`make lib DIMS="128 256"`, or `DIMS="128 256" ./setup.sh attention`): the build for a head is the multiple of 128 that holds it, and it serves every multiple of 8 up to it and
+above the previous build. So `DIMS="128 256"` takes 8, 16, .. 256; a head is 8 .. 128 on the 128-build, 136 .. 256 on the 256-build (`mlops_fbla_head_dim_supported` tells
+which). A head below its build's dimension needs no padding by the caller: its rows are `head_dim` channels, the library keeps the cache's channels past it 0 (the cache
+is the build's size: 64 and 80 take a 128-channel cache, 192 a 256-channel one) and the softmax scale default is `1 / sqrt(head_dim)`. `scale` is the model's otherwise.
+
+Builds of 384 and 512 channels do not exist: the decode's per-warp slots grow with the number of halves and pass the 48 KB of shared memory of a block on the
+architectures without a larger one (`fbla_kernels.cuh`). A head of 256 takes at most two queries a warp (a ratio of 4 query heads to a KV head runs as two virtual KV heads),
+and its tensor-core prefill is for sm_80 .. sm_89 (the DP4A prefill runs on every other card; `MLOPS_FBLA_TC_WIDE=0` forces it). Python: `mlops.attention.head_dim_supported(hd)`,
+`empty(..., head_dim=hd)`; `encode` and the calls take the head dimension from the tensors. `bench_fbla` per head dimension: `MLOPS_BENCH_HD=128,256`.
 
 ## License
 
