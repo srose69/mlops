@@ -217,6 +217,73 @@ def test_act():
     return f
 
 
+def test_chunked_backward():
+    """Real CUDA backend: uneven weight-row slices, both scale formats, global FP8 scaling/accumulation.
+    FP8 bits are checked against the SAME chunk GEMMs followed by the original full-tensor encoder:
+    changed GEMM tiling is allowed to change last bits vs an unchunked product, not the scale semantics.
+    """
+    import nvfp4effma
+    f = 0
+    torch.manual_seed(17)
+    n, k, c = 289, 128, 64
+    w = torch.randn(n, k, device="cuda") * .02
+    for sd in ("ue5m3", "e4m3"):
+        for act in ("exact", "int8", "nvfp4"):
+            for gd in (None, torch.float8_e5m2, torch.float8_e4m3fn):
+                lin = optim.QATLinear(k, n, weight=w, scale_dtype=sd, act=act, grad_dtype=gd, backward_chunk_rows=c)
+                q = lin.nvfp4_weight().dequantize(torch.float32)
+                old = dense_grad = None
+                ok = True
+                for _ in range(3):
+                    x = torch.randn(2, 7, k, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+                    y = lin(x)
+                    gy = torch.randn_like(y)
+                    x2, gy2 = x.detach().reshape(-1, k), gy.reshape(-1, n).float()
+                    xa = x2.float() if act == "exact" else (nvfp4effma.quantize_int8(x2).dequantize(torch.float32) if act == "int8"
+                                                           else nvfp4effma.quantize(x2).dequantize(torch.float32))
+                    grad = torch.cat([gy2[:, a:a+c].t() @ xa for a in range(0, n, c)])
+                    if gd is None:
+                        dense_grad = grad if dense_grad is None else dense_grad + grad
+                    else:
+                        if old is not None:
+                            grad += old[0].float() * old[1]
+                        # Whole-tensor encoding, independent of the two-pass implementation.
+                        g8, gs = functional.fp8_grad(grad, gd)
+                        old = (g8, gs)
+                    y.backward(gy)
+                    ok &= torch.allclose(x.grad.reshape(-1, k).float(), (gy2 @ q).bfloat16().float(), rtol=2 ** -6, atol=2 ** -8)
+                    if gd is None:
+                        ok &= torch.allclose(lin.weight.grad, dense_grad, rtol=1e-5, atol=1e-5)
+                    else:
+                        got, scale = lin.weight.grad_fp8
+                        ok &= lin.weight.grad is None and torch.equal(got.view(torch.uint8), g8.view(torch.uint8)) and float(scale) == gs
+                f += check(ok, f"chunked QATLinear {sd} act={act} grad_dtype={gd}: uneven slices, FP32 dgrad, "
+                               "one global FP8 scale and three-backward accumulation")
+    return f
+
+
+def test_chunked_backward_memory():
+    """CUDA peak allocated bytes for backward only (not a throughput benchmark or a model memory claim)."""
+    torch.manual_seed(18)
+    w = torch.randn(1024, 2048, device="cuda") * .02
+    peaks = []
+    for c in (None, 64):
+        lin = optim.QATLinear(2048, 1024, weight=w, grad_dtype=torch.float8_e5m2, backward_chunk_rows=c)
+        x = torch.randn(32, 2048, device="cuda", requires_grad=True)
+        gy = torch.randn(32, 1024, device="cuda")
+        lin(x).backward(gy)  # warm up backend/GEMMs before measuring
+        lin.weight.grad_fp8, x.grad = None, None
+        y = lin(x)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        y.backward(gy)
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+        del lin, x, y, gy
+    return check(peaks[1] < peaks[0], f"QATLinear FP8 backward CUDA peak allocated delta: full={peaks[0]} B, chunk64={peaks[1]} B")
+
+
 def test_grouped():
     """QATGroupedLinear: the forward is one launch equal to nvfp4effma.linear per group (bit for bit where that runs the tiled kernel, within the GEMV
     kernel's summation order otherwise), the backward exact group by group, trains with AdamWQAT, state_dict round trip, FP8 gradients."""
@@ -295,6 +362,63 @@ def test_grouped():
     return f
 
 
+def test_grouped_chunked_backward():
+    """Real CUDA: full-kernel oracle, partial chunks, changing/empty groups and FP8 accumulation.
+    Wgrad's ascending FP32 FMA chain is unchanged by output-row chunking, so FP8 bits/scales must agree.
+    Dgrad's changed reduction order is compared with tolerances, with a single cast to x's dtype.
+    """
+    f = 0
+    torch.manual_seed(71)
+    g, n, k, c = 4, 97, 128, 37
+    w = torch.randn(g, n, k, device="cuda") * .02
+    for sd in ("ue5m3", "e4m3"):
+        for act in ("exact", "int8", "nvfp4", "auto"):
+            for dt in (torch.float32, torch.bfloat16, torch.float16):
+                for gd in (None, torch.float8_e5m2, torch.float8_e4m3fn):
+                    kw = dict(weight=w, scale_dtype=sd, act=act, grad_dtype=gd)
+                    lin = optim.QATGroupedLinear(g, k, n, backward_chunk_rows=c, **kw)
+                    ref = optim.QATGroupedLinear(g, k, n, backward_chunk_rows=None, **kw)
+                    ok = True
+                    for boundaries in ([0, 0, 7, 7, 16], [0, 4, 4, 16, 16], [0, 2, 5, 5, 16]):
+                        seg = torch.tensor(boundaries, dtype=torch.int32, device="cuda")
+                        x = torch.randn(2, k, 8, device="cuda", dtype=dt).transpose(1, 2).requires_grad_()
+                        xr = x.detach().clone().requires_grad_()
+                        y, yr = lin(x, seg), ref(xr, seg)
+                        gy = torch.randn(2, n, 8, device="cuda", dtype=dt).transpose(1, 2)
+                        y.backward(gy); yr.backward(gy)
+                        ok &= torch.equal(y, yr) and torch.allclose(x.grad.float(), xr.grad.float(),
+                                rtol=1e-4 if dt == torch.float32 else 1e-2, atol=1e-5 if dt == torch.float32 else 1e-4)
+                        if gd is None:
+                            ok &= torch.equal(lin.weight.grad, ref.weight.grad)
+                        else:
+                            a, sa = lin.weight.grad_fp8
+                            b, sb = ref.weight.grad_fp8
+                            ok &= lin.weight.grad is None and torch.equal(a.view(torch.uint8), b.view(torch.uint8)) and torch.equal(sa, sb)
+                    f += check(ok, f"chunked grouped {sd} act={act} x={dt} grad={gd}: full-kernel oracle, changing empty groups, global FP8 accumulation")
+    return f
+
+
+def test_grouped_chunked_backward_memory():
+    """Backward-only peak allocated memory, real kernels, not an estimated allocation count."""
+    w = torch.randn(4, 512, 1024, device="cuda") * .02
+    peaks = []
+    seg = torch.tensor([0, 0, 8, 8, 32], dtype=torch.int32, device="cuda")
+    for c in (None, 64):
+        lin = optim.QATGroupedLinear(4, 1024, 512, weight=w, act="exact", grad_dtype=torch.float8_e5m2, backward_chunk_rows=c)
+        x = torch.randn(32, 1024, device="cuda", requires_grad=True)
+        gy = torch.randn(32, 512, device="cuda")
+        lin(x, seg).backward(gy)
+        lin.weight.grad_fp8, x.grad = None, None
+        y = lin(x, seg)
+        torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        y.backward(gy)
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+        del lin, x, y, gy
+    return check(peaks[1] < peaks[0], f"QATGroupedLinear FP8 backward CUDA peak delta: full={peaks[0]} B, chunk64={peaks[1]} B")
+
+
 def test_grouped_kernels():
     """mlops_qat_grouped_dgrad / _wgrad against per-group torch matmuls: every dtype pair, empty groups, n and k that are not tile multiples, rows past seg[groups]."""
     f = 0
@@ -325,6 +449,22 @@ def test_grouped_kernels():
     seg = torch.tensor([0, 10, 40], dtype=torch.int32, device="cuda")
     torch.library.opcheck(ops.grouped_dgrad, (gy, w, seg, 2, torch.float32))
     torch.library.opcheck(ops.grouped_wgrad, (gy, torch.randn(40, 64, device="cuda"), seg, 2))
+    wc = w[17:36].contiguous()
+    torch.library.opcheck(ops.grouped_dgrad_chunk, (gy, wc, seg, 1, 17, torch.zeros(40, 64, device="cuda")))
+    torch.library.opcheck(ops.grouped_wgrad_chunk, (gy, torch.randn(40, 64, device="cuda"), seg, 1, 17, 19))
+    # Empty batches: empty tensor pointers may be null; wrappers must not send those to the C API.
+    empty_gy, empty_x = gy[:0], torch.empty(0, 64, device="cuda")
+    empty_seg = torch.zeros(3, dtype=torch.int32, device="cuda")
+    torch.ops.mlops_optim.grouped_dgrad_chunk(empty_gy, wc, empty_seg, 1, 17, empty_x)
+    zeros = torch.ops.mlops_optim.grouped_wgrad_chunk(empty_gy, empty_x, empty_seg, 1, 17, 19)
+    f += check(zeros.shape == (19, 64) and not zeros.any(), "chunk kernels: empty batch gives zero wgrad and no dgrad launch")
+    # Invalid static dimensions/offsets must fail before launch, without reading device seg values.
+    for group, begin, count in [(-1, 0, 1), (2, 0, 1), (0, -1, 1), (0, 63, 2), (0, 0, -1)]:
+        try:
+            torch.ops.mlops_optim.grouped_wgrad_chunk(gy, torch.randn(40, 64, device="cuda"), seg, group, begin, count)
+            f += check(False, "invalid grouped chunk dimensions accepted")
+        except (ValueError, RuntimeError):
+            pass
     f += check(True, "opcheck of grouped_dgrad / grouped_wgrad: schema and Meta kernels agree with the CUDA ones")
     return f
 
@@ -347,8 +487,8 @@ def test_graph_capture():
     for grouped in (False, True):
         for act in ("exact", "int8", "nvfp4"):
             for gd in (None, torch.float8_e5m2):
-                make = (lambda: optim.QATGroupedLinear(G, K, N, weight=w, act=act, grad_dtype=gd, scale_dtype="ue5m3")) if grouped else \
-                       (lambda: optim.QATLinear(K, N, weight=w[:N], act=act, grad_dtype=gd, scale_dtype="ue5m3"))
+                make = (lambda: optim.QATGroupedLinear(G, K, N, weight=w, act=act, grad_dtype=gd, scale_dtype="ue5m3", backward_chunk_rows=37)) if grouped else \
+                       (lambda: optim.QATLinear(K, N, weight=w[:N], act=act, grad_dtype=gd, scale_dtype="ue5m3", backward_chunk_rows=37))
                 lin, ref = make(), make()
                 sx = torch.zeros(n, K, device="cuda", requires_grad=True)
                 sseg = segs[0].clone() if grouped else None
@@ -398,7 +538,7 @@ def test_operators():
     torch.library.opcheck(ops.adamw, (p, torch.randn_like(p), torch.zeros_like(p), torch.zeros_like(p), 1e-3, 0.9, 0.999, 1e-8, 0.0, 1, True, 1.0))
     f += check(True, "opcheck of adamw")
     G, N, K = 3, 64, 128
-    lin = optim.QATGroupedLinear(G, K, N)
+    lin = optim.QATGroupedLinear(G, K, N, backward_chunk_rows=23)
     seg = torch.tensor([0, 30, 30, 100], dtype=torch.int32, device="cuda")
     x = torch.randn(100, K, device="cuda", requires_grad=True)
     compiled = torch.compile(lambda a, s: lin(a, s), backend="aot_eager", fullgraph=True)
@@ -410,7 +550,7 @@ def test_operators():
     f += check(torch.allclose(y, lin(x, seg)) and torch.allclose(gc, x.grad, rtol=1e-4, atol=1e-4) and torch.allclose(gw, lin.weight.grad, rtol=1e-4, atol=1e-4),
                "QATGroupedLinear under torch.compile (aot_eager, fullgraph): forward and backward equal the eager ones")
     for act in ("exact", "int8", "nvfp4"):
-        single = optim.QATLinear(K, N, act=act)
+        single = optim.QATLinear(K, N, act=act, backward_chunk_rows=37)
         xs = torch.randn(48, K, device="cuda", requires_grad=True)
         y = torch.compile(lambda a: single(a), backend="aot_eager", fullgraph=True)(xs)
         y.backward(torch.ones_like(y))
@@ -439,7 +579,7 @@ def test_dequantized():
 
 
 def main():
-    f = test_adamw() + test_refusals() + test_qat() + test_to_e4m3() + test_fp8() + test_act() + test_grouped() + test_grouped_kernels() + test_graph_capture() + test_operators() + test_dequantized()
+    f = test_adamw() + test_refusals() + test_qat() + test_to_e4m3() + test_fp8() + test_act() + test_chunked_backward() + test_chunked_backward_memory() + test_grouped() + test_grouped_chunked_backward() + test_grouped_chunked_backward_memory() + test_grouped_kernels() + test_graph_capture() + test_operators() + test_dequantized()
     print("\nall passed" if not f else f"\n{f} FAILED")
     sys.exit(1 if f else 0)
 

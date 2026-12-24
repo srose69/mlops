@@ -7,7 +7,7 @@
 #ifndef MLOPS_OPTIMIZERS_H
 #define MLOPS_OPTIMIZERS_H
 
-#define MLOPS_OPTIMIZERS_VERSION "0.3.0"
+#define MLOPS_OPTIMIZERS_VERSION "0.4.0"
 
 #include "mlops_adamw.h"
 #include "mlops_adamw_qat.h"

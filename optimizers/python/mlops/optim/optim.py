@@ -145,29 +145,107 @@ class _NVFP4LinearFn(torch.autograd.Function):
     def backward(ctx, gy):
         layer = ctx.layer
         n, k = layer.out_features, layer.in_features
-        if ctx.mode == "exact":
-            (x2,) = ctx.saved_tensors
-            xa = x2.float()
-        elif ctx.mode == "int8":
-            xq, xs = ctx.saved_tensors
-            xa = (xq.float().view(-1, k // 16, 16) * xs.view(-1, k // 16, 1)).view(-1, k)
-        else:
-            xa = ctx.xq.dequantize(torch.float32)
-            del ctx.xq
-        q = layer.nvfp4_weight().dequantize(torch.float32)
         gy2 = gy.reshape(-1, n).float()
-        grad_q = _deliver_grad(layer, gy2.t() @ xa)
-        return (gy2 @ q).reshape(ctx.x_shape).to(ctx.x_dtype), grad_q, None
+        chunk_rows = layer.backward_chunk_rows
+        chunked = chunk_rows is not None and n > chunk_rows
+        grad_q = gx = None
+        if ctx.needs_input_grad[1]:
+            if ctx.mode == "exact":
+                (x2,) = ctx.saved_tensors
+                xa = x2.float()
+            elif ctx.mode == "int8":
+                xq, xs = ctx.saved_tensors
+                xa = (xq.float().view(-1, k // 16, 16) * xs.view(-1, k // 16, 1)).view(-1, k)
+            else:
+                xa = ctx.xq.dequantize(torch.float32)
+                del ctx.xq
+            grad_q = _linear_wgrad(layer, gy2, xa, chunk_rows) if chunked else _deliver_grad(layer, gy2.t() @ xa)
+            del xa
+        if ctx.needs_input_grad[0]:
+            if chunked:
+                # Split the reduction over output rows, but accumulate in FP32 and cast only once.
+                # addmm_ avoids a second full [tokens, in_features] temporary per chunk.
+                for start in range(0, n, chunk_rows):
+                    end = min(start + chunk_rows, n)
+                    q = layer._nvfp4_weight_rows(slice(start, end)).dequantize(torch.float32)
+                    if start == 0:
+                        gx = gy2[:, start:end] @ q
+                    else:
+                        gx.addmm_(gy2[:, start:end], q)
+                    del q
+            else:
+                gx = gy2 @ layer.nvfp4_weight().dequantize(torch.float32)
+            gx = gx.reshape(ctx.x_shape).to(ctx.x_dtype)
+        return gx, grad_q, None
+
+
+def _l2_chunk_rows(device, in_features):
+    """``backward_chunk_rows="auto"``: the rows of a dequantized FP32 chunk [rows, in_features] that fill half of the GPU's L2 (a multiple of 16, the block
+    size; the other half holds the gy / x tiles and the products). The chunk is then written once and read back from L2, not DRAM, by every token tile of the
+    dgrad GEMM that reuses it. Static device data: nothing is read back. 256 for a layer not on a CUDA device."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return 256
+    l2 = torch.cuda.get_device_properties(dev).L2_cache_size
+    return max(16, l2 // 2 // (4 * in_features) // 16 * 16)
+
+
+def _linear_wgrad(layer, gy, xa, chunk_rows):
+    """Bound FP32 weight-gradient scratch to output-row chunks (the dense result, if requested, is unavoidable).
+
+    FP8 uses two GEMM passes: first find ONE global amax of the accumulated gradient, then recompute and encode
+    directly into the final FP8 storage. This keeps _deliver_grad semantics: add the OLD decoded FP8 gradient
+    in FP32 before computing the new scale, not a scale per chunk or an unquantized microbatch sum. The old
+    bytes are never overwritten while either pass reads them. All scale arithmetic stays on the device.
+    """
+    n, k = layer.out_features, layer.in_features
+    if layer.grad_dtype is None:
+        grad = torch.empty((n, k), dtype=torch.float32, device=gy.device)
+        for start in range(0, n, chunk_rows):
+            end = min(start + chunk_rows, n)
+            grad[start:end] = gy[:, start:end].t() @ xa
+        return grad
+
+    old = layer.weight.grad_fp8
+
+    def accumulated_chunk(start, end):
+        grad = gy[:, start:end].t() @ xa
+        if old is not None:
+            g8, gs = old
+            grad += g8[start:end].float() * gs
+        return grad
+
+    amax = torch.zeros((), dtype=torch.float32, device=gy.device)
+    for start in range(0, n, chunk_rows):
+        end = min(start + chunk_rows, n)
+        grad = accumulated_chunk(start, end)
+        amax = torch.maximum(amax, grad.abs().amax())
+        del grad
+    # Keep exactly _fp8_encode's scale formula (including zero / nonfinite behavior).
+    s = torch.where(amax > 0, _FP8_MAX[layer.grad_dtype] / amax, torch.ones_like(amax))
+    encoded = torch.empty((n, k), dtype=layer.grad_dtype, device=gy.device)
+    for start in range(0, n, chunk_rows):
+        end = min(start + chunk_rows, n)
+        grad = accumulated_chunk(start, end)
+        encoded[start:end] = (grad * s).to(layer.grad_dtype)
+        del grad
+    layer.weight.grad_fp8 = encoded, 1.0 / s
+    return None
 
 
 class QATLinear(nn.Module):
     """Bias-free linear layer with an NVFP4 weight [out_features, in_features] trained by AdamWQAT; in_features a multiple of 64 (NVFP4EffMA's GEMM).
     The weight is initialized from ``weight`` if given (any dense dtype, not kept), else from N(0, init_std^2); the output has x's dtype. Forward is
-    NVFP4EffMA's GEMM, backward exact for it; the NVFP4 tensor and optimizer state are module buffers (``state_dict`` saves them)."""
+    NVFP4EffMA's GEMM, backward uses FP32 products of its operands. ``backward_chunk_rows`` (opt-in, default None; "auto": a chunk that fits half of the GPU's L2) bounds dequantized weight and
+    weight-gradient scratch along output rows; None uses the original full-matrix backward. Chunking changes dgrad's summation order
+    (not bit-identical); GEMM tiling may also change last-bit wgrad rounding. FP8 gradients require two wgrad passes for one global scale.
+    Saved activations, their FP32 backward decode and the FP32 input gradient are not chunked. The NVFP4 tensor and optimizer state
+    are module buffers (``state_dict`` saves them)."""
 
     def __init__(self, in_features: int, out_features: int, weight: Optional[torch.Tensor] = None,
                  init_std: float = 0.02, four_over_six: Optional[str] = None, scale_dtype: Optional[str] = None,
-                 grad_dtype: Optional[torch.dtype] = None, act: str = "exact", device="cuda"):
+                 grad_dtype: Optional[torch.dtype] = None, act: str = "exact", device="cuda",
+                 backward_chunk_rows: Optional[int] = None):
         super().__init__()
         if in_features % 64:
             raise ValueError(f"in_features ({in_features}) must be a multiple of 64 (NVFP4EffMA's GEMM)")
@@ -176,6 +254,11 @@ class QATLinear(nn.Module):
         if act not in _ACTS:
             raise ValueError(f"act must be one of {_ACTS}, got {act!r}")
         self.act = act
+        if backward_chunk_rows == "auto":
+            backward_chunk_rows = _l2_chunk_rows(device, in_features)
+        if backward_chunk_rows is not None and (type(backward_chunk_rows) is not int or backward_chunk_rows < 1):
+            raise ValueError(f"backward_chunk_rows must be a positive integer, 'auto' or None, got {backward_chunk_rows!r}")
+        self.backward_chunk_rows = backward_chunk_rows
         # grad_dtype: None (float32 weight.grad) or torch.float8_e5m2 / torch.float8_e4m3fn (weight.grad_fp8, amax-scaled)
         if grad_dtype is not None and grad_dtype not in _FP8_MAX:
             raise ValueError(f"grad_dtype must be None, torch.float8_e5m2 or torch.float8_e4m3fn, got {grad_dtype}")
@@ -237,9 +320,15 @@ class QATLinear(nn.Module):
 
     def nvfp4_weight(self):
         """The NVFP4 tensor the forward reads (views of this module's buffers)."""
+        return self._nvfp4_weight_rows(slice(None))
+
+    def _nvfp4_weight_rows(self, rows):
+        # QAT weights have linear block scales and one tensor-global amax. Slice BOTH packed arrays,
+        # retaining that amax and the scale recipe: re-quantizing a slice would change the weight.
         import nvfp4effma
-        return nvfp4effma.NVFP4Tensor(self.nvfp4_data, self.nvfp4_scales, amax=self.nvfp4_amax.view(torch.float32),
-                                      scale_max=self._scale_max, ue5m3=self.scale_dtype == "ue5m3")
+        return nvfp4effma.NVFP4Tensor(self.nvfp4_data[rows], self.nvfp4_scales[rows],
+                                      amax=self.nvfp4_amax.view(torch.float32), scale_max=self._scale_max,
+                                      ue5m3=self.scale_dtype == "ue5m3")
 
     def dequantized(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """The weight as a dense ``[out_features, in_features]`` tensor of ``dtype`` (the NVFP4 values, rounded once), for a layer whose weight a
@@ -301,20 +390,85 @@ class _GroupedNVFP4LinearFn(torch.autograd.Function):
     def backward(ctx, gy):
         layer = ctx.layer
         g, n, k = layer.groups, layer.group_out_features, layer.in_features
-        if ctx.mode == "exact":
-            xa, seg = ctx.saved_tensors
-        elif ctx.mode == "int8":
-            xq, xs, seg = ctx.saved_tensors
-            xa = (xq.float().view(-1, k // 16, 16) * xs.view(-1, k // 16, 1)).view(-1, k)
-        else:
-            (seg,) = ctx.saved_tensors
-            xa = ctx.xq.dequantize(torch.float32)
-            del ctx.xq
-        q = layer.nvfp4_weight().dequantize(torch.float32)
         gy2 = gy.reshape(-1, n).contiguous()
-        gx = torch.ops.mlops_optim.grouped_dgrad(gy2, q, seg, g, ctx.x_dtype)
-        grad_q = _deliver_grad(layer, torch.ops.mlops_optim.grouped_wgrad(gy2, xa, seg, g))
-        return gx.reshape(ctx.x_shape), grad_q, None, None
+        c = layer.backward_chunk_rows
+        chunked = c is not None and layer.out_features > c
+        grad_q = gx = None
+        if ctx.needs_input_grad[1]:
+            if ctx.mode == "exact":
+                xa, seg = ctx.saved_tensors
+            elif ctx.mode == "int8":
+                xq, xs, seg = ctx.saved_tensors
+                xa = (xq.float().view(-1, k // 16, 16) * xs.view(-1, k // 16, 1)).view(-1, k)
+            else:
+                (seg,) = ctx.saved_tensors
+                xa = ctx.xq.dequantize(torch.float32)
+                del ctx.xq
+            grad_q = (_grouped_wgrad(layer, gy2, xa, seg, c) if chunked else
+                      _deliver_grad(layer, torch.ops.mlops_optim.grouped_wgrad(gy2, xa, seg, g)))
+            del xa
+        else:
+            seg = ctx.saved_tensors[-1]
+        if ctx.needs_input_grad[0]:
+            if chunked:
+                gx = torch.zeros((gy2.shape[0], k), dtype=torch.float32, device=gy.device)
+                for group, start, end, offset in _grouped_chunks(layer, c):
+                    q = layer._nvfp4_weight_rows(slice(start, end)).dequantize(torch.float32)
+                    # One group's output columns, device segment boundaries, no zero-padded weight or gy.
+                    torch.ops.mlops_optim.grouped_dgrad_chunk(gy2, q, seg, group, offset, gx)
+                    del q
+                gx = gx.to(ctx.x_dtype)
+            else:
+                q = layer.nvfp4_weight().dequantize(torch.float32)
+                gx = torch.ops.mlops_optim.grouped_dgrad(gy2, q, seg, g, ctx.x_dtype)
+            gx = gx.reshape(ctx.x_shape)
+        return gx, grad_q, None, None
+
+
+def _grouped_chunks(layer, chunk_rows):
+    # Only static weight dimensions are inspected on the host. Each chunk is a contiguous slice of
+    # the STACKED weight and belongs to one group; even groups with no tokens follow the same schedule.
+    n = layer.group_out_features
+    for group in range(layer.groups):
+        for offset in range(0, n, chunk_rows):
+            start = group * n + offset
+            yield group, start, group * n + min(offset + chunk_rows, n), offset
+
+
+def _grouped_wgrad(layer, gy, xa, seg, chunk_rows):
+    n, k = layer.out_features, layer.in_features
+    old = layer.weight.grad_fp8
+
+    def accumulated_chunk(group, start, end, offset):
+        grad = torch.ops.mlops_optim.grouped_wgrad_chunk(gy, xa, seg, group, offset, end - start)
+        if layer.grad_dtype is not None and old is not None:
+            g8, gs = old
+            grad += g8[start:end].float() * gs
+        return grad
+
+    if layer.grad_dtype is None:
+        grad = torch.empty((n, k), dtype=torch.float32, device=gy.device)
+        for args in _grouped_chunks(layer, chunk_rows):
+            _, start, end, _ = args
+            grad[start:end] = accumulated_chunk(*args)
+        return grad
+
+    # As for _linear_wgrad: reduce ALL groups/chunks before encoding ANY chunk; preserve old bytes
+    # until both passes finish. Empty groups still contribute their accumulated OLD gradients.
+    amax = torch.zeros((), dtype=torch.float32, device=gy.device)
+    for args in _grouped_chunks(layer, chunk_rows):
+        grad = accumulated_chunk(*args)
+        amax = torch.maximum(amax, grad.abs().amax())
+        del grad
+    s = torch.where(amax > 0, _FP8_MAX[layer.grad_dtype] / amax, torch.ones_like(amax))
+    encoded = torch.empty((n, k), dtype=layer.grad_dtype, device=gy.device)
+    for args in _grouped_chunks(layer, chunk_rows):
+        _, start, end, _ = args
+        grad = accumulated_chunk(*args)
+        encoded[start:end] = (grad * s).to(layer.grad_dtype)
+        del grad
+    layer.weight.grad_fp8 = encoded, 1.0 / s
+    return None
 
 
 def _deliver_grad(layer, grad_q):
@@ -334,13 +488,15 @@ class QATGroupedLinear(QATLinear):
     stored stacked as one NVFP4 tensor ``[groups * out_features, in_features]`` with one amax and one AdamWQAT state, trained in place like
     ``QATLinear`` (same buffers, ``state_dict``, ``AdamWQAT``). ``forward(x, seg)``: ``x`` ``[rows, in_features]`` grouped by layer, the rows of
     layer ``g`` being ``seg[g]:seg[g + 1]`` (``seg``: int32 ``[groups + 1]`` on the device, ``seg[0] = 0``, ``seg[groups] == rows``); the forward is
-    one launch of nvfp4effma.grouped_linear and the backward two launches of mlops_qat_grouped_dgrad / _wgrad, none reading the counts on the host (no
+    one launch of nvfp4effma.grouped_linear; backward uses grouped FP32 kernels, none reading the counts on the host (no
     synchronization: the layer can be captured in a CUDA graph). ``act`` as for ``QATLinear`` (``"auto"`` is ``"int8"``: the groups' row counts are not
-    known on the host). ``weight`` (optional): ``[groups, out_features, in_features]`` or stacked, any dense dtype. in_features a multiple of 64."""
+    known on the host). ``backward_chunk_rows`` as for ``QATLinear``: at most that many stacked weight rows of scratch,
+    one group at a time; FP8 uses two passes and ONE global scale across all groups. None retains the full backward. ``weight`` (optional): ``[groups, out_features, in_features]`` or stacked, any dense dtype. in_features a multiple of 64."""
 
     def __init__(self, groups: int, in_features: int, out_features: int, weight: Optional[torch.Tensor] = None,
                  init_std: float = 0.02, four_over_six: Optional[str] = None, scale_dtype: Optional[str] = None,
-                 grad_dtype: Optional[torch.dtype] = None, act: str = "int8", device="cuda"):
+                 grad_dtype: Optional[torch.dtype] = None, act: str = "int8", device="cuda",
+                 backward_chunk_rows: Optional[int] = None):
         if groups < 1:
             raise ValueError(f"groups must be positive, got {groups}")
         if weight is not None:
@@ -348,7 +504,7 @@ class QATGroupedLinear(QATLinear):
                 raise ValueError(f"weight must hold {groups} x [{out_features}, {in_features}], got {tuple(weight.shape)}")
             weight = weight.reshape(groups * out_features, in_features)
         super().__init__(in_features, groups * out_features, weight=weight, init_std=init_std, four_over_six=four_over_six,
-                         scale_dtype=scale_dtype, grad_dtype=grad_dtype, act=act, device=device)
+                         scale_dtype=scale_dtype, grad_dtype=grad_dtype, act=act, device=device, backward_chunk_rows=backward_chunk_rows)
         self.groups, self.group_out_features = groups, out_features
 
     def forward(self, x: torch.Tensor, seg: torch.Tensor) -> torch.Tensor:

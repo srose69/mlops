@@ -5,7 +5,7 @@
  * (QATGroupedLinear; its forward is nvfp4a_gemm_grouped).  Group g owns the rows seg[g] .. seg[g + 1] of the row-major activations and gradients; seg
  * is a device array of groups + 1 non-decreasing int32 (seg[0] = 0, seg[groups] <= rows), so the row counts never reach the host: no synchronization,
  * the calls can be captured in a CUDA graph.  Stateless C calls over raw device pointers on an explicit cudaStream_t, a status instead of throwing.
- * The products are FP32 FMAs summed over the reduction index in ascending order: bit-reproducible, independent of the other groups and of the GPU.
+ * Each product uses FP32 FMAs in ascending reduction order; chunked dgrad adds partial products in the caller's chunk order.
  * Types and statuses are those of mlops_adamw.h. */
 #ifndef MLOPS_QAT_GROUPED_H
 #define MLOPS_QAT_GROUPED_H
@@ -28,6 +28,21 @@ mlops_adamw_status mlops_qat_grouped_dgrad(int groups, int n, int k, int rows, c
 mlops_adamw_status mlops_qat_grouped_wgrad(int groups, int n, int k, int rows, const void *gy, mlops_adamw_dtype gy_dtype, int ldgy,
                                            const void *x, mlops_adamw_dtype x_dtype, int ldx, float *dw, int lddw, const int *seg,
                                            cudaStream_t stream);
+
+/* Bounded-scratch variants for ONE group and gy columns [col_begin, col_begin + n). seg still points
+ * to the original device array (at least group + 2 entries). No host read, allocation or synchronization.
+ * w [n][k] is just that group's dequantized weight slice, NOT zero-padded to the full stacked weight.
+ * dgrad ADDS gy_slice @ w to FP32 dx [rows][k], which the caller initializes once; other groups' rows
+ * and rows past seg[group + 1] are untouched. Cast dx once after all chunks. Chunking changes the
+ * reduction order vs the full API. wgrad WRITES FP32 dw [n][k], including zeros for an empty group.
+ * ldgy is the FULL gy row stride (>= col_begin + n); remaining strides as above. All sizes/offsets are
+ * host-known weight dimensions; seg's values are read only on device. Caller validates group bounds. */
+mlops_adamw_status mlops_qat_grouped_dgrad_chunk(int group, int col_begin, int n, int k, int rows,
+    const void *gy, mlops_adamw_dtype gy_dtype, int ldgy, const float *w, int ldw,
+    float *dx, int ldx, const int *seg, cudaStream_t stream);
+mlops_adamw_status mlops_qat_grouped_wgrad_chunk(int group, int col_begin, int n, int k, int rows,
+    const void *gy, mlops_adamw_dtype gy_dtype, int ldgy, const void *x, mlops_adamw_dtype x_dtype, int ldx,
+    float *dw, int lddw, const int *seg, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

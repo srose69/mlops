@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -92,6 +93,65 @@ static int run(int groups, int n, int k, const std::vector<int> &counts, int tai
   return bad;
 }
 
+// Chunk APIs: unequal group sizes, empty groups, partial final output-row chunks, gy column offsets,
+// and distinct padded strides for ALL matrices. dgrad adds into FP32 and leaves other rows/padding alone.
+// `vec4`: strides that are multiples of 4 (the 128-bit load path, taken for chunks that begin at a multiple of 4; the quad cut by n or k
+// goes scalar), else odd strides (the scalar path).
+static int run_chunked(int groups, int n, int k, const std::vector<int> &counts, int tail,
+                       mlops_adamw_dtype gt, mlops_adamw_dtype xt, int chunk, bool vec4) {
+  std::vector<int> seg(groups + 1, 0);
+  for (int g = 0; g < groups; ++g) seg[g + 1] = seg[g] + counts[g];
+  const int n4 = (n + 3) / 4 * 4, k4 = (k + 3) / 4 * 4;
+  const int rows = seg.back() + tail, ldgy = vec4 ? n4 + 4 : n + 3, ldx = vec4 ? k4 + 8 : k + 5, ldw = vec4 ? k4 + 12 : k + 7,
+            lddw = vec4 ? k4 + 4 : k + 9, lddx = vec4 ? k4 + 16 : k + 11;
+  std::mt19937 rng(731 + n + chunk);
+  std::normal_distribution<float> normal;
+  std::vector<uint8_t> gy((size_t)rows * ldgy * esize(gt)), x((size_t)rows * ldx * esize(xt));
+  std::vector<float> w((size_t)groups * n * ldw), dx((size_t)rows * lddx, .25f);
+  for (size_t i = 0; i < (size_t)rows * ldgy; ++i) store(gt, gy.data(), i, normal(rng));
+  for (size_t i = 0; i < (size_t)rows * ldx; ++i) store(xt, x.data(), i, normal(rng));
+  for (float &v : w) v = normal(rng);
+  void *dgy = to_device(gy), *dxx = to_device(x);
+  float *ddx = to_device(dx);
+  int *dseg = to_device(seg);
+  int bad = 0;
+  for (int g = 0; g < groups; ++g)
+    for (int begin = 0; begin < n; begin += chunk) {
+      const int c = std::min(chunk, n - begin);
+      std::vector<float> wc((size_t)c * ldw), grad((size_t)c * lddw, -999.f);
+      memcpy(wc.data(), w.data() + ((size_t)g * n + begin) * ldw, wc.size() * sizeof(float));
+      float *dwc = to_device(wc), *dgrad = to_device(grad);
+      if (mlops_qat_grouped_dgrad_chunk(g, begin, c, k, rows, dgy, gt, ldgy, dwc, ldw, ddx, lddx, dseg, 0) != MLOPS_ADAMW_OK ||
+          mlops_qat_grouped_wgrad_chunk(g, begin, c, k, rows, dgy, gt, ldgy, dxx, xt, ldx, dgrad, lddw, dseg, 0) != MLOPS_ADAMW_OK) {
+        fprintf(stderr, "chunk call failed: %s\n", mlops_adamw_last_error());
+        exit(1);
+      }
+      CK(cudaMemcpy(grad.data(), dgrad, grad.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      for (int i = 0; i < c; ++i)
+        for (int j = 0; j < lddw; ++j) {
+          float expected = j < k ? 0.f : -999.f;
+          if (j < k)
+            for (int r = seg[g]; r < seg[g + 1]; ++r)
+              expected = fmaf(load(gt, gy.data(), (size_t)r * ldgy + begin + i), load(xt, x.data(), (size_t)r * ldx + j), expected);
+          const float v = grad[(size_t)i * lddw + j];
+          bad += memcmp(&v, &expected, sizeof(float)) != 0;
+        }
+      for (int r = seg[g]; r < seg[g + 1]; ++r)
+        for (int j = 0; j < k; ++j) {
+          float acc = 0.f;
+          for (int i = 0; i < c; ++i)
+            acc = fmaf(load(gt, gy.data(), (size_t)r * ldgy + begin + i), wc[(size_t)i * ldw + j], acc);
+          dx[(size_t)r * lddx + j] += acc;
+        }
+      CK(cudaFree(dwc)); CK(cudaFree(dgrad));
+    }
+  std::vector<float> got(dx.size());
+  CK(cudaMemcpy(got.data(), ddx, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < got.size(); ++i) bad += memcmp(&got[i], &dx[i], sizeof(float)) != 0;
+  for (void *ptr : {dgy, dxx, (void *)ddx, (void *)dseg}) CK(cudaFree(ptr));
+  return bad;
+}
+
 int main() {
   const mlops_adamw_dtype T[] = {MLOPS_ADAMW_FP32, MLOPS_ADAMW_BF16, MLOPS_ADAMW_FP16};
   const char *name[] = {"FP32", "BF16", "FP16"};
@@ -105,6 +165,16 @@ int main() {
         printf("groups %d n %3d k %3d gy %s x %s dx %s: %s\n", s.groups, s.n, s.k, name[a], name[b], name[(a + b) % 3], bad ? "FAILED" : "ok");
         failed += bad != 0;
       }
+  for (const Shape &s : shapes)
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b)
+        for (int chunk : {1, 17, 64, 65, 256})
+          for (bool vec4 : {false, true}) {
+            const int bad = run_chunked(s.groups, s.n, s.k, s.counts, s.tail, T[a], T[b], chunk, vec4);
+            printf("chunk %3d %s groups %d n %3d k %3d gy %s x %s: %s\n", chunk, vec4 ? "vec4  " : "scalar", s.groups, s.n, s.k,
+                   name[a], name[b], bad ? "FAILED" : "ok");
+            failed += bad != 0;
+          }
   // argument checks
   float f;
   int seg[2] = {0, 1};
@@ -115,6 +185,15 @@ int main() {
     ++failed;
   } else {
     printf("argument checks: ok\n");
+  }
+  if (mlops_qat_grouped_dgrad_chunk(-1, 0, 4, 4, 1, &f, MLOPS_ADAMW_FP32, 4, &f, 4, &f, 4, seg, 0) != MLOPS_ADAMW_INVALID_VALUE ||
+      mlops_qat_grouped_dgrad_chunk(0, 3, 2, 4, 1, &f, MLOPS_ADAMW_FP32, 4, &f, 4, &f, 4, seg, 0) != MLOPS_ADAMW_INVALID_VALUE ||
+      mlops_qat_grouped_wgrad_chunk(0, 0, 4, 4, 1, &f, MLOPS_ADAMW_E5M2, 4, &f, MLOPS_ADAMW_FP32, 4, &f, 4, seg, 0) != MLOPS_ADAMW_INVALID_VALUE ||
+      mlops_qat_grouped_wgrad_chunk(0, 0, 4, 4, 1, &f, MLOPS_ADAMW_FP32, 4, &f, MLOPS_ADAMW_FP32, 3, &f, 4, seg, 0) != MLOPS_ADAMW_INVALID_VALUE) {
+    printf("chunk argument checks: FAILED\n");
+    ++failed;
+  } else {
+    printf("chunk argument checks: ok\n");
   }
   printf("%s\n", failed ? "FAILED" : "ALL PASS");
   return failed != 0;

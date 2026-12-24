@@ -106,14 +106,23 @@ Both are regular `torch.optim.Optimizer`s: parameter groups, `lr` changes throug
   the block-scale moves, in null standard deviations, default 3) and `seed` (stochastic rounding; each
   parameter gets its own stream from its position in the optimizer). Its moments live in the layers'
   buffers, so a checkpoint needs `model.state_dict()`; `opt_qat.state_dict()` carries only step counts.
-* **`QATGroupedLinear(groups, in, out, weight=None, init_std=0.02, four_over_six=None, scale_dtype=None, grad_dtype=None)`**:
+* **`QATGroupedLinear(groups, in, out, weight=None, init_std=0.02, four_over_six=None, scale_dtype=None, grad_dtype=None, act="int8", device="cuda", backward_chunk_rows=None)`**:
   `groups` bias-free layers (the experts of a mixture of experts) stored as one stacked NVFP4 tensor `[groups * out, in]`, one amax
   and one AdamWQAT state, otherwise a `QATLinear`. `forward(x, seg)`: `x` `[rows, in]` grouped by layer (`seg`: int32 `[groups + 1]` on
   the device, layer `g` owning rows `seg[g]:seg[g + 1]`) in one launch of `nvfp4effma.grouped_linear` (`act` as for `QATLinear`; `"auto"` is
-  `"int8"`); the backward is exact group by group, two launches of `mlops_qat_grouped_dgrad` / `_wgrad` (FP32 grouped GEMMs on the dequantized weight and
-  the activations, `include/mlops_qat_grouped.h`). The row counts stay on the device in both directions. `QATLinear.dequantized(dtype)`
-  returns the weight as a dense tensor whose gradient goes to the NVFP4 weight, for computations that use it elementwise.
-* **`QATLinear(in, out, weight=None, init_std=0.02, four_over_six=None, scale_dtype=None, grad_dtype=None, act="exact")`**:
+  `"int8"`); backward uses FP32 grouped GEMMs on the dequantized operands (`include/mlops_qat_grouped.h`).
+  `backward_chunk_rows` is opt-in (default `None`), as for `QATLinear`: at most that many **stacked weight rows**
+  are decoded or have FP32 wgrad scratch at once, independent of the number of groups. A chunk belongs
+  to one group, so group boundaries may make chunks smaller than the bound. The chunk kernels select
+  device `seg[g]:seg[g+1]` and the matching columns of the full `gy` via offsets/strides; they do not
+  allocate full zero-padded weights/gradients or copy counts to the host. Empty groups and partial last
+  chunks are supported, with the old accumulated gradients of empty groups retained. FP8 wgrad uses two
+  passes and **one global scale over all groups**, not one scale per expert. FP32 dgrad accumulates into
+  one `[rows, in]` buffer in place and casts once. `None` (or a bound >= `groups * out`) retains the original
+  full grouped backward. The row counts stay on the device in both directions, including chunked backward.
+  `QATLinear.dequantized(dtype)` returns the weight as a dense tensor whose gradient goes to the NVFP4
+  weight, for computations that use it elementwise.
+* **`QATLinear(in, out, weight=None, init_std=0.02, four_over_six=None, scale_dtype=None, grad_dtype=None, act="exact", device="cuda", backward_chunk_rows=None)`**:
   bias-free linear layer, `in` a multiple of 64. The initial weight is quantized by `nvfp4effma.quantize`
   (1 × 16 blocks, amax global, optionally 4over6). `scale_dtype`: `"ue5m3"` (the default) or `"e4m3"`
   (the default with `four_over_six`), see [block scales](#block-scales-ue5m3-by-default). The forward is
@@ -132,12 +141,40 @@ Both are regular `torch.optim.Optimizer`s: parameter groups, `lr` changes throug
   buffers, so `state_dict` / `load_state_dict`, `.to(device)` and `model.half()` work as usual (dtype casts
   leave the NVFP4 bytes alone). `layer.weight` is a `QATParameter`: a float32 `[out, in]` handle with 4 bytes
   of storage, for autograd and the optimizer only, never read as a weight.
+
+  **Backward scratch:** `QATLinear` and `QATGroupedLinear` take an opt-in `backward_chunk_rows` (default `None`: the original full-matrix backward, unchanged
+  numerics and speed; a typical value is 256). When `out` exceeds that bound (stacked `groups * out` for grouped), at most that many weight rows at once
+  are dequantized for `grad_x`, with FP32 accumulation
+  and one final cast to x's dtype. For FP8 gradients it computes `grad_q` in two chunked GEMM passes:
+  one finds the **single tensor-global amax**, the other recomputes and encodes directly into final
+  FP8 storage. Accumulation still adds the previously stored FP8 gradient decoded with its old scale
+  **before** choosing the new global scale; it does not introduce per-chunk scales or accumulate
+  unquantized microbatches. The optimizer, formats and checkpoints are unchanged.
+
+  This replaces full `[out, in]` (or `[groups * out, in]`) FP32 weight/FP8-gradient temporaries with `O(backward_chunk_rows * in)`
+  FP32 scratch (several chunk-sized buffers may coexist). The final FP8 gradient, any previous FP8
+  gradient during accumulation, the FP32 activation decode and the FP32 `[tokens, in]` input gradient
+  still occupy memory. `grad_dtype=None` must still return a full FP32 weight gradient. Smaller chunks
+  trade memory for more launches; FP8 uses roughly twice the weight-gradient GEMM work. Splitting
+  dgrad's reduction changes summation order; GEMM tiling can also change last-bit wgrad rounding, so
+  results need not be bit-identical to the original full GEMMs. Use `backward_chunk_rows=None` to
+  retain the original full-matrix products. Bounds at least as large as the total stacked output rows
+  also use that path.
+  The option is Python configuration, not checkpoint data; reapply it when constructing a layer.
+  `backward_chunk_rows="auto"` takes the rows of a dequantized FP32 chunk that fill half of the GPU's L2 (a multiple of 16), so that the
+  dgrad GEMM re-reads the chunk from L2 for every token tile; it is resolved once from the device's L2 size when the layer is built. It trades
+  launches for cache residency: on a GTX 1080 (2 MiB L2) a 4096-wide layer gets 64 rows and is slower than 256, so measure before using it.
+  The grouped kernels (full and chunked) load their gy / x / w tiles as 128-bit (FP32) or 64-bit (BF16 / FP16) vectors, the `quad4` loads of
+  `mlops_adamw`, when the row strides are multiples of 4 and the pointers 16-byte aligned (otherwise scalar loads); the sums are unchanged,
+  bit for bit.
+  `dequantized()` explicitly requests a full dense weight and is not chunked by this option.
 * **Gradients**: `grad_dtype=None` gives a float32 `weight.grad`. `torch.float8_e5m2` /
   `torch.float8_e4m3fn` gives `weight.grad_fp8 = (FP8 bytes, grad_scale)` with amax scaling instead (the
   scale is a float32 scalar tensor on the device: nothing is read back; PyTorch does not allow an FP8
   `.grad` on a float32 tensor). Several backwards before a step accumulate.
-  The backward computes the product in float32 and encodes it, so this saves optimizer traffic but no
-  GEMM work. `AdamWQAT.zero_grad` clears both.
+  The backward computes products in float32 and encodes them (`QATLinear` and `QATGroupedLinear` use bounded scratch
+  and two GEMM passes as above), so this saves gradient storage/optimizer traffic, not GEMM work.
+  `AdamWQAT.zero_grad` clears both.
 * **`split_params(model)`**: (dense parameters, QAT parameters), each parameter once.
 * **CUDA graphs and `torch.compile`**: the forward and backward of `QATLinear` and `QATGroupedLinear` (every `act`, float32 and FP8
   gradients) read nothing back to the host, so they can be captured in a CUDA graph and replayed with new inputs (and, for the grouped
@@ -218,8 +255,12 @@ to `mlops/`). The tests and the bench also link NVFP4EffMA's library (`NVFP4EFFM
 
 ```sh
 python python/tests/test_optim.py      # AdamW vs torch.optim.AdamW, refusals, QATLinear + AdamWQAT vs QATState
-                                       # (float32 and E5M2 gradients), every act, state_dict, model.half()
+                                       # every act, state_dict, model.half(); chunked linear/grouped backward,
+                                       # FP8 accumulation, backward CUDA peak memory, opcheck, compile and graph replay
+make out/test_qat_grouped && ./out/test_qat_grouped  # CUDA C: full/chunk kernels vs FP32 FMA host oracle,
+                                                   # padded strides, partial chunks, empty groups, invalid arguments
 python python/tests/test_reference.py  # kernel vs reference, byte for byte on every state array
+python -m pytest python/tests/test_qat_backward_cpu.py  # CPU: real backward, mocked NVFP4 backend; needs torch + pytest only
 ```
 
 To run the reference test on the sm_89+ FP8 path on any GPU, build into a scratch directory with

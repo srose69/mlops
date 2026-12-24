@@ -3,10 +3,13 @@
 // PyTorch bindings of mlops-optimizers (mlops.optim._C): mlops_adamw / mlops_adamw_qat (../../include). The NVFP4 tensor is taken as NVFP4EffMA's own
 // bindings take operands: flat (data, scales, global, flags, scale_max), unpacked by the Python layer from an nvfp4effma.NVFP4Tensor; the QAT state is
 // one uint8 tensor. The initial quantization is nvfp4effma.quantize's (Python), so nothing here links NVFP4EffMA.
-#include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include <torch/csrc/utils/pybind.h>
+#include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <optional>
+#include <climits>
 #include <string>
 #include "mlops_optimizers.h"
 
@@ -87,7 +90,7 @@ void adamw(Tensor param, Tensor grad, Tensor exp_avg, Tensor exp_avg_sq, double 
   const c10::cuda::CUDAGuard guard(dev);
   check_status(mlops_adamw(&cfg, param.numel(), param.data_ptr(), dense_dtype(param.scalar_type(), "param"),
                            grad.data_ptr(), dense_dtype(grad.scalar_type(), "grad"), exp_avg.data_ptr<float>(),
-                           exp_avg_sq.data_ptr<float>(), at::cuda::getCurrentCUDAStream().stream()),
+                           exp_avg_sq.data_ptr<float>(), c10::cuda::getCurrentCUDAStream().stream()),
                "mlops_adamw");
 }
 
@@ -114,7 +117,7 @@ void qat_init_quantized(Tensor w, Tensor state, Tensor q_data, Tensor q_scales, 
   const nvfp4a_tensor q = as_nvfp4(q_data, q_scales, q_global, q_flags, q_smax, dev, "q");
   const c10::cuda::CUDAGuard guard(dev);
   check_status(mlops_adamw_qat_init_quantized((int)rows, (int)cols, w.data_ptr(), dense_dtype(w.scalar_type(), "w"), &q,
-                                              &st, at::cuda::getCurrentCUDAStream().stream()),
+                                              &st, c10::cuda::getCurrentCUDAStream().stream()),
                "mlops_adamw_qat_init_quantized");
 }
 
@@ -130,7 +133,7 @@ void qat_step(Tensor grad, Tensor state, Tensor q_data, Tensor q_scales, OptT q_
                                    (float)grad_scale, (float)scale_z, (uint32_t)seed};
   const c10::cuda::CUDAGuard guard(dev);
   check_status(mlops_adamw_qat(&cfg, (int)rows, (int)cols, grad.data_ptr(), qat_grad_dtype(grad.scalar_type()), &q,
-                               &st, at::cuda::getCurrentCUDAStream().stream()),
+                               &st, c10::cuda::getCurrentCUDAStream().stream()),
                "mlops_adamw_qat");
 }
 
@@ -154,7 +157,7 @@ Tensor grouped_dgrad(const Tensor &gy, const Tensor &w, const Tensor &seg, int64
   const c10::cuda::CUDAGuard guard(dev);
   check_status(mlops_qat_grouped_dgrad((int)groups, (int)n, (int)k, (int)rows, gy.data_ptr(), dense_dtype(gy.scalar_type(), "gy"), (int)n,
                                        w.data_ptr<float>(), (int)k, dx.data_ptr(), dense_dtype(out_dtype, "dx"), (int)k, seg.data_ptr<int>(),
-                                       at::cuda::getCurrentCUDAStream().stream()),
+                                       c10::cuda::getCurrentCUDAStream().stream()),
                "mlops_qat_grouped_dgrad");
   return dx;
 }
@@ -171,9 +174,57 @@ Tensor grouped_wgrad(const Tensor &gy, const Tensor &x, const Tensor &seg, int64
   const c10::cuda::CUDAGuard guard(dev);
   check_status(mlops_qat_grouped_wgrad((int)groups, (int)n, (int)k, (int)rows, gy.data_ptr(), dense_dtype(gy.scalar_type(), "gy"), (int)n, x.data_ptr(),
                                        dense_dtype(x.scalar_type(), "x"), (int)k, dw.data_ptr<float>(), (int)k, seg.data_ptr<int>(),
-                                       at::cuda::getCurrentCUDAStream().stream()),
+                                       c10::cuda::getCurrentCUDAStream().stream()),
                "mlops_qat_grouped_wgrad");
   return dw;
+}
+
+// Chunk operators keep full contiguous gy/x and device seg; offsets select a group's weight rows.
+void check_grouped_chunk(const Tensor &gy, const Tensor &seg, int64_t group, int64_t begin, int64_t count) {
+  contig_dense(gy, gy.device(), "gy");
+  TORCH_CHECK_VALUE(gy.dim() == 2 && seg.dim() == 1 && seg.numel() >= 2, "gy must be [rows, n], seg [groups + 1]");
+  check_seg(seg, seg.numel() - 1, gy.device());
+  TORCH_CHECK_VALUE(group >= 0 && group < seg.numel() - 1 && group <= INT_MAX, "group is out of bounds");
+  TORCH_CHECK_VALUE(begin >= 0 && count >= 0 && begin <= gy.size(1) && count <= gy.size(1) - begin,
+                    "chunk columns are out of bounds");
+  TORCH_CHECK_VALUE(gy.size(0) <= INT_MAX && gy.size(1) <= INT_MAX, "gy dimensions exceed int32");
+}
+
+void grouped_dgrad_chunk(const Tensor &gy, const Tensor &w, const Tensor &seg, int64_t group, int64_t begin, Tensor dx) {
+  TORCH_CHECK_VALUE(w.dim() == 2 && dx.dim() == 2, "w and dx must be matrices");
+  check_grouped_chunk(gy, seg, group, begin, w.size(0));
+  contig_dense(w, gy.device(), "w");
+  contig_dense(dx, gy.device(), "dx");
+  TORCH_CHECK_TYPE(w.scalar_type() == at::kFloat && dx.scalar_type() == at::kFloat, "w and dx must be float32");
+  TORCH_CHECK_VALUE(dx.size(0) == gy.size(0) && dx.size(1) == w.size(1) && w.size(1) <= INT_MAX,
+                    "dx must be [gy.rows, w.columns] with int32 dimensions");
+  const c10::cuda::CUDAGuard guard(gy.device());
+  // Empty token batches need no launch (and CUDA's empty tensor pointers may be null).
+  if (gy.size(0) == 0 || w.numel() == 0) return;
+  check_status(mlops_qat_grouped_dgrad_chunk((int)group, (int)begin, (int)w.size(0), (int)w.size(1), (int)gy.size(0),
+      gy.data_ptr(), dense_dtype(gy.scalar_type(), "gy"), (int)gy.size(1), w.data_ptr<float>(), (int)w.size(1),
+      dx.data_ptr<float>(), (int)dx.size(1), seg.data_ptr<int>(), c10::cuda::getCurrentCUDAStream().stream()),
+      "mlops_qat_grouped_dgrad_chunk");
+}
+
+Tensor grouped_wgrad_chunk(const Tensor &gy, const Tensor &x, const Tensor &seg, int64_t group, int64_t begin, int64_t count) {
+  check_grouped_chunk(gy, seg, group, begin, count);
+  contig_dense(x, gy.device(), "x");
+  TORCH_CHECK_VALUE(x.dim() == 2 && x.size(0) == gy.size(0) && x.size(1) <= INT_MAX, "x must be [gy.rows, k], k int32");
+  const c10::cuda::CUDAGuard guard(gy.device());
+  if (gy.size(0) == 0) return at::zeros({count, x.size(1)}, gy.options().dtype(at::kFloat));
+  Tensor dw = at::empty({count, x.size(1)}, gy.options().dtype(at::kFloat));
+  if (dw.numel() == 0) return dw;
+  check_status(mlops_qat_grouped_wgrad_chunk((int)group, (int)begin, (int)count, (int)x.size(1), (int)gy.size(0),
+      gy.data_ptr(), dense_dtype(gy.scalar_type(), "gy"), (int)gy.size(1), x.data_ptr(), dense_dtype(x.scalar_type(), "x"),
+      (int)x.size(1), dw.data_ptr<float>(), (int)x.size(1), seg.data_ptr<int>(), c10::cuda::getCurrentCUDAStream().stream()),
+      "mlops_qat_grouped_wgrad_chunk");
+  return dw;
+}
+
+void grouped_dgrad_chunk_meta(const Tensor &, const Tensor &, const Tensor &, int64_t, int64_t, Tensor) {}
+Tensor grouped_wgrad_chunk_meta(const Tensor &gy, const Tensor &x, const Tensor &, int64_t, int64_t, int64_t count) {
+  return at::empty({count, x.size(1)}, gy.options().dtype(at::kFloat));
 }
 
 Tensor grouped_dgrad_meta(const Tensor &gy, const Tensor &w, const Tensor &, int64_t groups, at::ScalarType out_dtype) {
@@ -192,6 +243,8 @@ Tensor grouped_wgrad_meta(const Tensor &gy, const Tensor &x, const Tensor &, int
 // and CUDA graphs treat each call as one opaque node instead of breaking the graph at the extension's functions.  The calls enqueue on the current
 // stream and read nothing back, except what the optimizers take as host numbers (lr, step, grad_scale).
 TORCH_LIBRARY(mlops_optim, m) {
+  m.def("grouped_dgrad_chunk(Tensor gy, Tensor w, Tensor seg, int group, int begin, Tensor(a!) dx) -> ()");
+  m.def("grouped_wgrad_chunk(Tensor gy, Tensor x, Tensor seg, int group, int begin, int count) -> Tensor");
   m.def("grouped_dgrad(Tensor gy, Tensor w, Tensor seg, int groups, ScalarType out_dtype) -> Tensor");
   m.def("grouped_wgrad(Tensor gy, Tensor x, Tensor seg, int groups) -> Tensor");
   m.def("adamw(Tensor(a!) param, Tensor grad, Tensor(b!) exp_avg, Tensor(c!) exp_avg_sq, float lr, float beta1, float beta2, float eps, "
@@ -201,6 +254,8 @@ TORCH_LIBRARY(mlops_optim, m) {
 }
 
 TORCH_LIBRARY_IMPL(mlops_optim, CUDA, m) {
+  m.impl("grouped_dgrad_chunk", &grouped_dgrad_chunk);
+  m.impl("grouped_wgrad_chunk", &grouped_wgrad_chunk);
   m.impl("grouped_dgrad", &grouped_dgrad);
   m.impl("grouped_wgrad", &grouped_wgrad);
   m.impl("adamw", &adamw);
@@ -208,6 +263,8 @@ TORCH_LIBRARY_IMPL(mlops_optim, CUDA, m) {
 }
 
 TORCH_LIBRARY_IMPL(mlops_optim, Meta, m) {
+  m.impl("grouped_dgrad_chunk", &grouped_dgrad_chunk_meta);
+  m.impl("grouped_wgrad_chunk", &grouped_wgrad_chunk_meta);
   m.impl("grouped_dgrad", &grouped_dgrad_meta);
   m.impl("grouped_wgrad", &grouped_wgrad_meta);
   m.impl("adamw", [](Tensor, Tensor, Tensor, Tensor, double, double, double, double, double, int64_t, bool, double) {});
@@ -224,6 +281,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("adamw", &adamw, py::arg("param"), py::arg("grad"), py::arg("exp_avg"), py::arg("exp_avg_sq"), py::arg("lr"),
         py::arg("beta1"), py::arg("beta2"), py::arg("eps"), py::arg("weight_decay"), py::arg("step"),
         py::arg("bias_correction"), py::arg("grad_scale"));
+  m.def("grouped_dgrad_chunk", &grouped_dgrad_chunk, py::arg("gy"), py::arg("w"), py::arg("seg"), py::arg("group"), py::arg("begin"), py::arg("dx"));
+  m.def("grouped_wgrad_chunk", &grouped_wgrad_chunk, py::arg("gy"), py::arg("x"), py::arg("seg"), py::arg("group"), py::arg("begin"), py::arg("count"));
   m.def("grouped_dgrad", &grouped_dgrad, py::arg("gy"), py::arg("w"), py::arg("seg"), py::arg("groups"), py::arg("out_dtype"));
   m.def("grouped_wgrad", &grouped_wgrad, py::arg("gy"), py::arg("x"), py::arg("seg"), py::arg("groups"));
   m.def("qat_state_bytes", &qat_state_bytes, py::arg("rows"), py::arg("cols"));
