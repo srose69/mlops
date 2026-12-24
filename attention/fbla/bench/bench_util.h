@@ -90,7 +90,7 @@ class Bench {
   template <class F> BenchRow run(F f, int reps_default) {
     const int reps = std::max(1, env("MLOPS_BENCH_REPS", reps_default));
     f(); cudaDeviceSynchronize();
-    std::this_thread::sleep_for(std::chrono::seconds(env("MLOPS_BENCH_COOL", 1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(env("MLOPS_BENCH_COOL_MS", 1000 * env("MLOPS_BENCH_COOL", 1))));  // (MLOPS_BENCH_COOL_MS: finer than whole seconds)
     std::atomic<bool> running{true};
     double sum = 0; long n = 0;
     std::thread sampler([&] {

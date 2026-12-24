@@ -5,6 +5,7 @@
 #include "mlops_fbla.h"
 #include "bench_util.h"
 #include <cmath>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -283,11 +284,11 @@ int main() {
   printf("DRAM peak %.0f GB/s (%d-bit bus), D2D copy %.0f GB/s read+write; B = 1, D = 128; "
          "cache capacity %d\n", peak, p.memoryBusWidth, copy_gbs, cap);
   if (fixed_reps >= 0)
-    printf("median of %d calls per row after %d s idle; SM clock sampled through NVML\n", fixed_reps,
-           Bench::env("MLOPS_BENCH_COOL", 1));
+    printf("median of %d calls per row after %.2f s idle; SM clock sampled through NVML\n", fixed_reps,
+           Bench::env("MLOPS_BENCH_COOL_MS", 1000 * Bench::env("MLOPS_BENCH_COOL", 1)) * 1e-3);
   else
-    printf("median after %d s idle; default repeats give about 1 s timed work per row; "
-           "SM clock sampled through NVML\n", Bench::env("MLOPS_BENCH_COOL", 1));
+    printf("median after %.2f s idle; default repeats give about 1 s timed work per row; "
+           "SM clock sampled through NVML\n", Bench::env("MLOPS_BENCH_COOL_MS", 1000 * Bench::env("MLOPS_BENCH_COOL", 1)) * 1e-3);
   if (bench.flushing()) printf("cold L2: a buffer of twice its size written before every timed call\n");
   printf("\n%-6s %3s %3s %9s %12s %14s %10s %10s %12s %9s %8s\n"
          "%-6s %3s %3s %9s %12s %14s %10s %10s %12s %9s %8s\n",
@@ -303,12 +304,21 @@ int main() {
   for (const int hd : dims) {
   HD = hd;
   if (getenv("MLOPS_BENCH_HD")) { printf("\n==== head dimension %d (cache of %d channels) ====\n", HD, DB()); fflush(stdout); }
-  const int heads[][2] = {{1, 2}, {1, 4}, {8, 2}, {16, 2}};  // (KV heads, q heads per KV head)
+  // MLOPS_BENCH_GEOM=KV:GQA,KV:GQA,...: the decode geometries (KV heads, q heads per KV head; default 1:2, 1:4, 8:2, 16:2);
+  // MLOPS_BENCH_CTX=n,n,...: the decode contexts (default 16K .. 1M)
+  std::vector<std::array<int, 2>> heads = {{1, 2}, {1, 4}, {8, 2}, {16, 2}};
+  if (const char *e = getenv("MLOPS_BENCH_GEOM")) {
+    heads.clear();
+    for (const char *c = e; *c;) { const int kv = atoi(c); while (*c && *c != ':') ++c; if (*c) ++c; heads.push_back({kv, atoi(c)}); while (*c && *c != ',') ++c; if (*c) ++c; }
+  }
+  std::vector<int> ctx_list;
+  if (const char *e = getenv("MLOPS_BENCH_CTX")) for (const char *c = e; *c;) { ctx_list.push_back(atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
   for (const auto &hg : heads)
     for (int fmt = 0; fmt < 2; ++fmt) {
       const int KH = hg[0], gqa = hg[1], cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-      const std::vector<int> sizes = short_decode ? std::vector<int>{16, 128, 300, 1024}
-                                                 : std::vector<int>{16384, 65536, 131072, 262144, 524288, 1048576};
+      const std::vector<int> sizes = !ctx_list.empty() ? ctx_list
+                                     : short_decode ? std::vector<int>{16, 128, 300, 1024}
+                                                    : std::vector<int>{16384, 65536, 131072, 262144, 524288, 1048576};
       auto name = [&](char *s, size_t n, int t) { snprintf(s, n, "FBLA %s%d+%d KV=%d GQA=%d N=%d", dtag().c_str(), cb, fb, KH, gqa, t); };
       bool any = false;
       for (int n : sizes) { char s[64]; name(s, sizeof s, n); any |= bench_want(s); }
