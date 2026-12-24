@@ -1,4 +1,3 @@
-#include <chrono>
 // SPDX-License-Identifier: AGPL-3.0-only WITH AdditionRef-Linking-Attribution-Exception
 // Copyright (C) 2026 srose69. mlops; see NOTICE, LICENSE and LICENSE-EXCEPTION (additional terms).
 // mlops_fbla_decode against a float64 host model of the format's definition (include/mlops_fbla.h): per group q-hat = rint(z * fl(127 / max|z|)), z = q * step_K exact, sq = max|z| *
@@ -9,6 +8,7 @@
 #include "rope.cuh"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -523,6 +523,7 @@ __global__ void step_chunk(int *length, int *count, const int *counts, int i) {
 static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::vector<int> counts, unsigned seed,
                           bool append_only = false) {
   ExclusiveGpu exclusive;  // (captures a graph)
+  const int hd = hdim();  // the rows of the tensors the library gets and gives; the cache's windows have DT channels a row
   const int max_count = *std::max_element(counts.begin(), counts.end());
   int total = 0;
   for (int c : counts) total += c;
@@ -536,7 +537,7 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
   struct Cache { uint8_t *c, *f; uint16_t *m, *e; mlops_fbla_cache x; uint8_t *cb_, *fb_; uint16_t *mb_; uint8_t *im = nullptr; } cache[2];
   {
     mlops_fbla_config one{1, 1, 1, 0, 0.f, 0.f, fmt, G};
-    one.head_dim = DT;
+    one.head_dim = DT;  // (the build)
     const size_t slot = mlops_fbla_images_bytes(&one);  // (0 where the prefill runs on CUDA cores)
     for (Cache &k : cache) {
       place(std::vector<uint8_t>(heads * cg * uc, 0), uc, heads, cg, &k.cb_);
@@ -551,17 +552,17 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
       }
     }
   }
-  const std::vector<uint16_t> kv = randn(2 * heads * (n0 + total) * DT, 2.f), qall = randn((size_t)B * QH * total * DT, 1.5f);
+  const std::vector<uint16_t> kv = randn(2 * heads * (n0 + total) * hd, 2.f), qall = randn((size_t)B * QH * total * hd, 1.5f);
   mlops_fbla_config cfg{B, QH, KH, 0, 0.f, 0.f, fmt, cap};
-  cfg.head_dim = DT;
+  cfg.head_dim = hdim();
   set_strides(cfg, heads);
   {  // the prompt, n0 tokens, into both, attending (the closed groups get their images: a prefill_at cannot
      // build images of groups older than its own chunk)
-    const std::vector<uint16_t> p(kv.begin(), kv.begin() + 2 * heads * n0 * DT), pq = randn((size_t)B * QH * n0 * DT, 1.5f);
+    const std::vector<uint16_t> p(kv.begin(), kv.begin() + 2 * heads * n0 * hd), pq = randn((size_t)B * QH * n0 * hd, 1.5f);
     uint16_t *d = up(p), *dq = up(pq), *dout;
     CK(cudaMalloc(&dout, pq.size() * 2));
     for (Cache &k : cache)
-      if (mlops_fbla_prefill(&cfg, n0, dq, d, d + heads * n0 * DT, &k.x, dout, 0)) {
+      if (mlops_fbla_prefill(&cfg, n0, dq, d, d + heads * n0 * hd, &k.x, dout, 0)) {
         fprintf(stderr, "%s\n", mlops_fbla_last_error());
         exit(1);
       }
@@ -573,16 +574,16 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
   std::vector<std::vector<uint16_t>> outs;
   int pos = n0;
   for (int cnt : counts) {
-    std::vector<uint16_t> kh(heads * cnt * DT), vh(kh.size()), qh((size_t)B * QH * cnt * DT);
+    std::vector<uint16_t> kh(heads * cnt * hd), vh(kh.size()), qh((size_t)B * QH * cnt * hd);
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < cnt; ++t)
-        for (int x = 0; x < DT; ++x) {
-          kh[(h * cnt + t) * DT + x] = kv[(h * (n0 + total) + pos + t) * DT + x];
-          vh[(h * cnt + t) * DT + x] = kv[(heads * (n0 + total) + h * (n0 + total) + pos + t) * DT + x];
+        for (int x = 0; x < hd; ++x) {
+          kh[(h * cnt + t) * hd + x] = kv[(h * (n0 + total) + pos + t) * hd + x];
+          vh[(h * cnt + t) * hd + x] = kv[(heads * (n0 + total) + h * (n0 + total) + pos + t) * hd + x];
         }
     for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
       for (int t = 0; t < cnt; ++t)
-        for (int x = 0; x < DT; ++x) qh[(hq * cnt + t) * DT + x] = qall[(hq * total + (pos - n0) + t) * DT + x];
+        for (int x = 0; x < hd; ++x) qh[(hq * cnt + t) * hd + x] = qall[(hq * total + (pos - n0) + t) * hd + x];
     uint16_t *dk = up(kh), *dv = up(vh), *dq = up(qh), *dout;
     CK(cudaMalloc(&dout, qh.size() * 2));
     mlops_fbla_config c = cfg;
@@ -611,16 +612,16 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
   pos = n0;
   for (int i = 0; i < n; ++i) {
     const int cnt = counts[i];
-    std::vector<uint16_t> kh(heads * max_count * DT, 0), vh(kh.size()), qh((size_t)B * QH * max_count * DT, 0);
+    std::vector<uint16_t> kh(heads * max_count * hd, 0), vh(kh.size()), qh((size_t)B * QH * max_count * hd, 0);
     for (size_t h = 0; h < heads; ++h)
       for (int t = 0; t < cnt; ++t)
-        for (int x = 0; x < DT; ++x) {
-          kh[(h * max_count + t) * DT + x] = kv[(h * (n0 + total) + pos + t) * DT + x];
-          vh[(h * max_count + t) * DT + x] = kv[(heads * (n0 + total) + h * (n0 + total) + pos + t) * DT + x];
+        for (int x = 0; x < hd; ++x) {
+          kh[(h * max_count + t) * hd + x] = kv[(h * (n0 + total) + pos + t) * hd + x];
+          vh[(h * max_count + t) * hd + x] = kv[(heads * (n0 + total) + h * (n0 + total) + pos + t) * hd + x];
         }
     for (size_t hq = 0; hq < (size_t)B * QH; ++hq)
       for (int t = 0; t < cnt; ++t)
-        for (int x = 0; x < DT; ++x) qh[(hq * max_count + t) * DT + x] = qall[(hq * total + (pos - n0) + t) * DT + x];
+        for (int x = 0; x < hd; ++x) qh[(hq * max_count + t) * hd + x] = qall[(hq * total + (pos - n0) + t) * hd + x];
     dk[i] = up(kh); dv[i] = up(vh); dq[i] = up(qh);
     CK(cudaMalloc(&dout[i], qh.size() * 2));
     pos += cnt;
@@ -643,11 +644,11 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
   CK(cudaStreamSynchronize(st));
   long differ = 0;
   if (!append_only) {
-    std::vector<uint16_t> all((size_t)B * QH * max_count * DT);
+    std::vector<uint16_t> all((size_t)B * QH * max_count * hd);
     for (int i = 0; i < n; ++i) {
       CK(cudaMemcpy(all.data(), dout[i], all.size() * 2, cudaMemcpyDeviceToHost));
       for (size_t h = 0; h < (size_t)B * QH; ++h)  // the used rows within each head's ceiling-sized block
-        differ += memcmp(all.data() + h * max_count * DT, outs[i].data() + h * counts[i] * DT, (size_t)counts[i] * DT * 2) != 0;
+        differ += memcmp(all.data() + h * max_count * hd, outs[i].data() + h * counts[i] * hd, (size_t)counts[i] * hd * 2) != 0;
     }
   }
   long bytes_differ = 0;  // the caches after the last chunk
@@ -671,7 +672,7 @@ static int run_prefill_at(int cb, int fb, int B, int QH, int KH, int n0, std::ve
   }
   const bool ok = differ == 0 && bytes_differ == 0;
   char dims[16] = "";
-  if (DT != 128) snprintf(dims, sizeof dims, " D=%d", DT);
+  if (hdim() != 128) snprintf(dims, sizeof dims, " D=%d", hdim());
   say("[%s] prefill_at %d+%d%s B=%d heads %d/%d tokens %d..%d, %zu chunks (max %d)%s%s: chunk outputs differing %ld, cache elements differing %ld\n",
          ok ? "PASS" : "FAIL", cb, fb, dims, B, QH, KH, n0, n0 + total, counts.size(), max_count,
          append_only ? ", append only" : "", g_strided ? " (strided)" : "", differ, bytes_differ);
@@ -694,7 +695,8 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
   ExclusiveGpu exclusive;  // (captures a graph)
   const int cap = n0 + steps + 100;
   const size_t heads = (size_t)B * KH, cg = (cap + G - 1) / G;
-  const size_t uc = 8u * 2 * cb * 256, uf = 8u * 2 * fb * 256;
+  const size_t uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
+  const int hd = hdim();  // the rows of the library's tensors; the cache's windows have DT channels a row
   const mlops_fbla_format fmt = cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2;
   std::mt19937 r(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
@@ -703,25 +705,26 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
   for (Cache &k : cache) {
     place(std::vector<uint8_t>(heads * cg * uc, 0), uc, heads, cg, &k.cb_);
     place(std::vector<uint8_t>(heads * cg * uf, 0), uf, heads, cg, &k.fb_);
-    place(std::vector<uint16_t>(heads * cg * 512, 0), 512, heads, cg, &k.mb_);
-    k.e = up(std::vector<uint16_t>(4 * heads * G * D, 0));
-    k.x = {own(k.cb_, uc, heads), own(k.fb_, uf, heads), own(k.mb_, 512, heads), k.e, k.e + heads * G * D, k.e + 2 * heads * G * D,
-           k.e + 3 * heads * G * D, nullptr};
+    place(std::vector<uint16_t>(heads * cg * um, 0), um, heads, cg, &k.mb_);
+    k.e = up(std::vector<uint16_t>(4 * heads * G * DT, 0));
+    k.x = {own(k.cb_, uc, heads), own(k.fb_, uf, heads), own(k.mb_, um, heads), k.e, k.e + heads * G * DT, k.e + 2 * heads * G * DT,
+           k.e + 3 * heads * G * DT, nullptr};
   }
   mlops_fbla_config cfg{B, QH, KH, 0, 0.f, tau, fmt, cap, 0, 0};
+  cfg.head_dim = hd;
   set_strides(cfg, heads);
   {  // the prompt, n0 tokens, into both
-    const std::vector<uint16_t> kv = randn(2 * heads * n0 * D, 2.f);
+    const std::vector<uint16_t> kv = randn(2 * heads * n0 * hd, 2.f);
     uint16_t *d = up(kv);
     for (Cache &k : cache)
-      if (mlops_fbla_prefill(&cfg, n0, nullptr, d, d + heads * n0 * D, &k.x, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
+      if (mlops_fbla_prefill(&cfg, n0, nullptr, d, d + heads * n0 * hd, &k.x, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
     cudaFree(d);
   }
-  // fixed buffers of the step: k, v [heads, D], q [B QH, D], the outputs, the device length, the scratches
+  // fixed buffers of the step: k, v [heads, hd], q [B QH, hd], the outputs, the device length, the scratches
   uint16_t *dk, *dv, *dq, *out[2];
   int *dlen;
-  CK(cudaMalloc(&dk, heads * D * 2)); CK(cudaMalloc(&dv, heads * D * 2)); CK(cudaMalloc(&dq, (size_t)B * QH * D * 2));
-  for (auto &o : out) CK(cudaMalloc(&o, (size_t)B * QH * D * 2));
+  CK(cudaMalloc(&dk, heads * hd * 2)); CK(cudaMalloc(&dv, heads * hd * 2)); CK(cudaMalloc(&dq, (size_t)B * QH * hd * 2));
+  for (auto &o : out) CK(cudaMalloc(&o, (size_t)B * QH * hd * 2));
   CK(cudaMalloc(&dlen, 4)); CK(cudaMemcpy(dlen, &n0, 4, cudaMemcpyHostToDevice));
   mlops_fbla_config lc = cfg;
   lc.tokens = cap;
@@ -741,7 +744,7 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
   CK(cudaGraphInstantiate(&exec, graph, 0));
   long differ = 0;
   for (int s = 0; s < steps; ++s) {
-    const std::vector<uint16_t> kh = randn(heads * D, 2.f), vh = randn(heads * D, 2.f), qh = randn((size_t)B * QH * D, 1.5f);
+    const std::vector<uint16_t> kh = randn(heads * hd, 2.f), vh = randn(heads * hd, 2.f), qh = randn((size_t)B * QH * hd, 1.5f);
     CK(cudaMemcpy(dk, kh.data(), kh.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dv, vh.data(), vh.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dq, qh.data(), qh.size() * 2, cudaMemcpyHostToDevice));
@@ -753,7 +756,7 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
     CK(cudaDeviceSynchronize());
     CK(cudaGraphLaunch(exec, st));
     CK(cudaStreamSynchronize(st));
-    std::vector<uint16_t> o0((size_t)B * QH * D), o1(o0.size());
+    std::vector<uint16_t> o0((size_t)B * QH * hd), o1(o0.size());
     CK(cudaMemcpy(o0.data(), out[0], o0.size() * 2, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(o1.data(), out[1], o1.size() * 2, cudaMemcpyDeviceToHost));
     differ += o0 != o1;
@@ -762,8 +765,8 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
   {
     const auto a = gather(cache[0].cb_, heads * cg * uc, uc, heads, cg), b = gather(cache[1].cb_, heads * cg * uc, uc, heads, cg);
     const auto af = gather(cache[0].fb_, heads * cg * uf, uf, heads, cg), bf = gather(cache[1].fb_, heads * cg * uf, uf, heads, cg);
-    const auto am = gather(cache[0].mb_, heads * cg * 512, 512, heads, cg), bm = gather(cache[1].mb_, heads * cg * 512, 512, heads, cg);
-    std::vector<uint16_t> ae(4 * heads * G * D), be(ae.size());
+    const auto am = gather(cache[0].mb_, heads * cg * um, um, heads, cg), bm = gather(cache[1].mb_, heads * cg * um, um, heads, cg);
+    std::vector<uint16_t> ae(4 * heads * G * DT), be(ae.size());
     CK(cudaMemcpy(ae.data(), cache[0].e, ae.size() * 2, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(be.data(), cache[1].e, be.size() * 2, cudaMemcpyDeviceToHost));
     for (size_t i = 0; i < a.size(); ++i) bytes += a[i] != b[i];
@@ -774,8 +777,8 @@ static int run_device_length(int cb, int fb, int B, int QH, int KH, int n0, int 
   int length = 0;
   CK(cudaMemcpy(&length, dlen, 4, cudaMemcpyDeviceToHost));
   const bool ok = differ == 0 && bytes == 0 && length == n0 + steps;
-  say("[%s] device length %d+%d B=%d heads %d/%d tokens %d .. %d tau %-6g%s: outputs differing %ld, cache elements differing %ld\n",
-         ok ? "PASS" : "FAIL", cb, fb, B, QH, KH, n0, n0 + steps, tau, g_strided ? " (strided)" : "", differ, bytes);
+  say("[%s] device length %d+%d%s B=%d heads %d/%d tokens %d .. %d tau %-6g%s: outputs differing %ld, cache elements differing %ld\n",
+         ok ? "PASS" : "FAIL", cb, fb, hd != 128 ? (" D=" + std::to_string(hd)).c_str() : "", B, QH, KH, n0, n0 + steps, tau, g_strided ? " (strided)" : "", differ, bytes);
   cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
   for (Cache &k : cache) for (void *x : {(void *)k.cb_, (void *)k.fb_, (void *)k.mb_, (void *)k.e}) cudaFree(x);
   for (void *x : {(void *)dk, (void *)dv, (void *)dq, (void *)out[0], (void *)out[1], (void *)dlen, scratch[0], scratch[1]}) cudaFree(x);
@@ -924,47 +927,49 @@ static int run_qkv(int cb, int fb, int B, int QH, int KH, int n0, int steps, boo
 // the default [q_heads][position][128]: the same values, by mlops_fbla_prefill and by mlops_fbla_prefill_at (count < max_count),
 // the items' write ranges inside the array.
 static int run_out_layout(int cb, int fb, int QH, int KH, int n0, int count, int max_count, unsigned seed) {
-  const int cap = n0 + max_count + 1;
+  const int cap = n0 + max_count + 1, hd = hdim();  // hd: the rows of the library's tensors; the cache's windows have DT channels a row
   const size_t heads = KH, cg = (cap + G - 1) / G;
-  const size_t uc = 8u * 2 * cb * 256, uf = 8u * 2 * fb * 256;
+  const size_t uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
   const mlops_fbla_format fmt = cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2;
   std::mt19937 r(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
   auto randn = [&](size_t n, float sd) { std::vector<uint16_t> v(n); for (auto &x : v) x = f2b(sd * n01(r)); return v; };
   struct Cache { uint16_t *e; mlops_fbla_cache x; uint8_t *cb_, *fb_, *im = nullptr; uint16_t *mb_; } cache[2];
-  const mlops_fbla_config one{1, 1, 1, 0, 0.f, 0.f, fmt, G};
+  mlops_fbla_config one{1, 1, 1, 0, 0.f, 0.f, fmt, G};
+  one.head_dim = DT;  // (the build)
   const size_t slot = mlops_fbla_images_bytes(&one);
   for (Cache &k : cache) {
     place(std::vector<uint8_t>(heads * cg * uc, 0), uc, heads, cg, &k.cb_);
     place(std::vector<uint8_t>(heads * cg * uf, 0), uf, heads, cg, &k.fb_);
-    place(std::vector<uint16_t>(heads * cg * 512, 0), 512, heads, cg, &k.mb_);
-    k.e = up(std::vector<uint16_t>(4 * heads * G * D, 0));
-    k.x = {own(k.cb_, uc, heads), own(k.fb_, uf, heads), own(k.mb_, 512, heads), k.e, k.e + heads * G * D, k.e + 2 * heads * G * D,
-           k.e + 3 * heads * G * D, nullptr};
+    place(std::vector<uint16_t>(heads * cg * um, 0), um, heads, cg, &k.mb_);
+    k.e = up(std::vector<uint16_t>(4 * heads * G * DT, 0));
+    k.x = {own(k.cb_, uc, heads), own(k.fb_, uf, heads), own(k.mb_, um, heads), k.e, k.e + heads * G * DT, k.e + 2 * heads * G * DT,
+           k.e + 3 * heads * G * DT, nullptr};
     if (slot) {
       place(std::vector<uint8_t>(heads * cg * slot, 0), slot, heads, cg, &k.im);
       k.x.tc_images = own(k.im, slot, heads);
     }
   }
   mlops_fbla_config cfg{1, QH, KH, 0, 0.f, 0.f, fmt, cap};
+  cfg.head_dim = hd;
   set_strides(cfg, heads);
-  const std::vector<uint16_t> pk = randn(2 * heads * n0 * D, 2.f), pq = randn((size_t)QH * n0 * D, 1.5f);
+  const std::vector<uint16_t> pk = randn(2 * heads * n0 * hd, 2.f), pq = randn((size_t)QH * n0 * hd, 1.5f);
   uint16_t *dpk = up(pk), *dpq = up(pq), *dpo;
   CK(cudaMalloc(&dpo, pq.size() * 2 + 16));
   if (n0)
     for (Cache &k : cache)
-      if (mlops_fbla_prefill(&cfg, n0, dpq, dpk, dpk + heads * n0 * D, &k.x, dpo, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
-  const std::vector<uint16_t> kc = randn(2 * heads * max_count * D, 2.f), qc = randn((size_t)QH * max_count * D, 1.5f);
-  uint16_t *dk = up(kc), *dv = dk + heads * max_count * D, *dq = up(qc);
-  const size_t qn = (size_t)QH * max_count * D;
+      if (mlops_fbla_prefill(&cfg, n0, dpq, dpk, dpk + heads * n0 * hd, &k.x, dpo, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
+  const std::vector<uint16_t> kc = randn(2 * heads * max_count * hd, 2.f), qc = randn((size_t)QH * max_count * hd, 1.5f);
+  uint16_t *dk = up(kc), *dv = dk + heads * max_count * hd, *dq = up(qc);
+  const size_t qn = (size_t)QH * max_count * hd;
   uint16_t *o_head = up(std::vector<uint16_t>(qn, 0xA5A5)), *o_tok = up(std::vector<uint16_t>(qn, 0xA5A5));
   int *len, *cnt;
   CK(cudaMalloc(&len, 4)); CK(cudaMemcpy(len, &n0, 4, cudaMemcpyHostToDevice));
   CK(cudaMalloc(&cnt, 4)); CK(cudaMemcpy(cnt, &count, 4, cudaMemcpyHostToDevice));
   mlops_fbla_config c0 = cfg, c1 = cfg;
   c0.tokens = c1.tokens = 0;
-  c1.out_head_stride = D;
-  c1.out_token_stride = (int64_t)QH * D;
+  c1.out_head_stride = hd;
+  c1.out_token_stride = (int64_t)QH * hd;
   if (mlops_fbla_prefill_at(&c0, len, cnt, max_count, dq, dk, dv, &cache[0].x, o_head, 0) ||
       mlops_fbla_prefill_at(&c1, len, cnt, max_count, dq, dk, dv, &cache[1].x, o_tok, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
   CK(cudaDeviceSynchronize());
@@ -974,8 +979,8 @@ static int run_out_layout(int cb, int fb, int QH, int KH, int n0, int count, int
   long diff = 0, untouched = 0;
   for (int h = 0; h < QH; ++h)
     for (int i = 0; i < max_count; ++i)
-      for (int e = 0; e < D; ++e) {
-        const uint16_t x = a[((size_t)h * max_count + i) * D + e], y = b[(size_t)i * QH * D + (size_t)h * D + e];
+      for (int e = 0; e < hd; ++e) {
+        const uint16_t x = a[((size_t)h * max_count + i) * hd + e], y = b[(size_t)i * QH * hd + (size_t)h * hd + e];
         if (i < count) diff += x != y;
         else untouched += (x != 0xA5A5) + (y != 0xA5A5);
       }
@@ -999,9 +1004,9 @@ static int run_out_layout(int cb, int fb, int QH, int KH, int n0, int count, int
       }
     }
   for (int i = 0; i < count; ++i)
-    for (int h = 0; h < QH; ++h) bad += !covered[((size_t)i * QH + h) * D * 2] || !covered[((size_t)i * QH + h) * D * 2 + D * 2 - 1];
+    for (int h = 0; h < QH; ++h) bad += !covered[((size_t)i * QH + h) * hd * 2] || !covered[((size_t)i * QH + h) * hd * 2 + hd * 2 - 1];
   const bool ok = diff == 0 && untouched == 0 && bad == 0;
-  say("[%s] out layout %d+%d heads %d/%d positions %d + %d of %d: differing %ld, past the count touched %ld, bad ranges %ld\n", ok ? "PASS" : "FAIL", cb, fb, QH, KH,
+  say("[%s] out layout %d+%d%s heads %d/%d positions %d + %d of %d: differing %ld, past the count touched %ld, bad ranges %ld\n", ok ? "PASS" : "FAIL", cb, fb, hd != 128 ? (" D=" + std::to_string(hd)).c_str() : "", QH, KH,
          n0, count, max_count, diff, untouched, bad);
   for (Cache &k : cache) for (void *x : {(void *)k.cb_, (void *)k.fb_, (void *)k.mb_, (void *)k.e, (void *)k.im}) cudaFree(x);
   for (void *x : {(void *)dpk, (void *)dpq, (void *)dpo, (void *)dk, (void *)dq, (void *)o_head, (void *)o_tok, (void *)len, (void *)cnt}) cudaFree(x);
@@ -1104,54 +1109,68 @@ static int run_qkv_chunk(int QH, int KH, int n0, int count, int max_count, bool 
 }
 
 // Every case is a job on a pool of threads (the host models dominate); a job's flags (strided units, images) are its own.
-// Batch rows of different lengths (cfg.length_stride = 1): the step (qkv_at or append_at, then decode_at) over the batch against each row run alone
-// (batch 1, its own cache, the row's length), bit for bit: the outputs at every step, then the caches.
+// Batch rows of different lengths (cfg.length_stride = 1): the step (qkv_at or append_at, then decode_at) over the batch against
+//  - each row run alone (batch 1, its own cache, the row's length): q and the caches bit for bit, the attention output within the regrouping of its sums (the decode's
+//    CTAs per KV head follow from the batch: the wave is filled by batch * kv_heads heads, so the alone row sums in another order): relative to the row's norm;
+//  - each row run in a batch of B copies of itself (the same lengths in every row, so the same CTAs per head and the same order of every sum): bit for bit, outputs, q and
+//    caches -- what a row gets does not depend on the other rows' lengths.
 __global__ void advance_rows(int *length, int n) { if (threadIdx.x < n) ++length[threadIdx.x]; }
 
 static int run_batch_lengths(int cb, int fb, int QH, int KH, std::vector<int> n0s, int steps, bool via_qkv, unsigned seed) {
   ExclusiveGpu exclusive;  // (the calls' once-per-thread setup)
-  const int B = (int)n0s.size(), cap = *std::max_element(n0s.begin(), n0s.end()) + steps + 100, qg = QH / KH;
-  const size_t heads = (size_t)B * KH, cg = (cap + G - 1) / G, row = (size_t)KH * (qg + 2) * D, uc = 8u * 2 * cb * 256, uf = 8u * 2 * fb * 256;
+  const int hd = hdim(), B = (int)n0s.size(), cap = *std::max_element(n0s.begin(), n0s.end()) + steps + 100, qg = QH / KH;
+  const size_t heads = (size_t)B * KH, cg = (cap + G - 1) / G, row = (size_t)KH * (qg + 2) * hd, uc = 8u * H() * 2 * cb * 256, uf = 8u * H() * 2 * fb * 256, um = 512 * H();
   const mlops_fbla_format fmt = cb == 3 ? MLOPS_FBLA_3P3 : MLOPS_FBLA_4P2;
   std::mt19937 r(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
-  auto randn = [&](size_t n, float sd) { std::vector<uint16_t> v(n); for (auto &x : v) x = f2b(sd * n01(r)); return v; };
+  float vmax = 0.f;  // the largest |value| of the case's inputs: a bound of |V|, and the attention output is a convex combination of V
+  auto randn = [&](size_t n, float sd) { std::vector<uint16_t> v(n); for (auto &x : v) { x = f2b(sd * n01(r)); vmax = std::max(vmax, fabsf(b2f(x))); } return v; };
   auto zeros = [&](size_t bytes) { void *p; CK(cudaMalloc(&p, bytes)); CK(cudaMemset(p, 0, bytes)); return p; };
   // a cache of `h` KV heads; rows of the batched one are views at KV head b * KH
   struct Store { uint8_t *c, *f; uint16_t *m, *e; size_t h; };
-  auto make = [&](size_t h) { return Store{(uint8_t *)zeros(h * cg * uc), (uint8_t *)zeros(h * cg * uf), (uint16_t *)zeros(h * cg * 1024), (uint16_t *)zeros(4 * h * G * D * 2), h}; };
+  auto make = [&](size_t h) { return Store{(uint8_t *)zeros(h * cg * uc), (uint8_t *)zeros(h * cg * uf), (uint16_t *)zeros(h * cg * 2 * um), (uint16_t *)zeros(4 * h * G * DT * 2), h}; };
   auto view = [&](const Store &s, size_t b) {
-    const size_t h0 = b * KH, plane = s.h * G * D;
-    return mlops_fbla_cache{s.c + h0 * cg * uc, s.f + h0 * cg * uf, s.m + h0 * cg * 512, s.e + h0 * G * D, s.e + plane + h0 * G * D,
-                            s.e + 2 * plane + h0 * G * D, s.e + 3 * plane + h0 * G * D, nullptr};
+    const size_t h0 = b * KH, plane = s.h * G * DT;
+    return mlops_fbla_cache{s.c + h0 * cg * uc, s.f + h0 * cg * uf, s.m + h0 * cg * um, s.e + h0 * G * DT, s.e + plane + h0 * G * DT,
+                            s.e + 2 * plane + h0 * G * DT, s.e + 3 * plane + h0 * G * DT, nullptr};
   };
   const Store whole = make(heads);
-  std::vector<Store> alone;
-  for (int b = 0; b < B; ++b) alone.push_back(make(KH));
+  std::vector<Store> alone, copies;  // alone[b]: row b by itself; copies[b]: a batch of B rows, each row b's
+  for (int b = 0; b < B; ++b) { alone.push_back(make(KH)); copies.push_back(make(heads)); }
   mlops_fbla_config one{1, QH, KH, 0, 0.f, 1e-3f, fmt, cap, 0, 0}, all{B, QH, KH, 0, 0.f, 1e-3f, fmt, cap, 0, 0};
+  one.head_dim = all.head_dim = hd;
   all.length_stride = 1;
-  for (int b = 0; b < B; ++b) {  // each row's prompt, the same in both
+  for (int b = 0; b < B; ++b) {  // each row's prompt, the same in all of them
     if (!n0s[b]) continue;
-    const std::vector<uint16_t> kv = randn(2 * (size_t)KH * n0s[b] * D, 2.f);
+    const std::vector<uint16_t> kv = randn(2 * (size_t)KH * n0s[b] * hd, 2.f);
     uint16_t *d = up(kv);
-    mlops_fbla_cache w = view(whole, b), a = view(alone[b], 0);
     mlops_fbla_config c = one;
-    if (mlops_fbla_prefill(&c, n0s[b], nullptr, d, d + (size_t)KH * n0s[b] * D, &w, nullptr, 0) ||
-        mlops_fbla_prefill(&c, n0s[b], nullptr, d, d + (size_t)KH * n0s[b] * D, &a, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
+    std::vector<mlops_fbla_cache> targets = {view(whole, b), view(alone[b], 0)};
+    for (int x = 0; x < B; ++x) targets.push_back(view(copies[b], x));
+    for (mlops_fbla_cache &t : targets)
+      if (mlops_fbla_prefill(&c, n0s[b], nullptr, d, d + (size_t)KH * n0s[b] * hd, &t, nullptr, 0)) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); }
     CK(cudaDeviceSynchronize());
     cudaFree(d);
   }
-  std::vector<float> freq(4 * 64);
-  for (int i = 0; i < 64; ++i) {  // mlops_rope_freq of theta 1e6
-    const double f = pow(1e6, -2.0 * i / D) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
+  std::vector<float> freq(4 * (hd / 2));
+  for (int i = 0; i < hd / 2; ++i) {  // mlops_rope_freq of theta 1e6
+    const double f = pow(1e6, -2.0 * i / hd) / (2 * M_PI), g = fmod(65536.0 * f, 1.0);
     freq[4 * i] = (float)f; freq[4 * i + 1] = (float)(f - (float)f);
     freq[4 * i + 2] = (float)g; freq[4 * i + 3] = (float)(g - (float)g);
   }
   float *dfreq = up(freq);
-  uint16_t *dqw = up(randn(D, 0.5f)), *dkw = up(randn(D, 0.5f)), *dqkv, *dk, *dv, *dq, *dqo, *dout;
-  CK(cudaMalloc(&dqkv, B * row * 2)); CK(cudaMalloc(&dk, heads * D * 2)); CK(cudaMalloc(&dv, heads * D * 2));
-  CK(cudaMalloc(&dq, (size_t)B * QH * D * 2)); CK(cudaMalloc(&dqo, (size_t)B * QH * D * 2)); CK(cudaMalloc(&dout, (size_t)B * QH * D * 2));
-  uint16_t *rqo = (uint16_t *)zeros((size_t)B * QH * D * 2), *rout = (uint16_t *)zeros((size_t)B * QH * D * 2);
+  uint16_t *dqw = up(randn(hd, 0.5f)), *dkw = up(randn(hd, 0.5f)), *dqkv, *dk, *dv, *dq, *dqo, *dout;
+  CK(cudaMalloc(&dqkv, B * row * 2)); CK(cudaMalloc(&dk, heads * hd * 2)); CK(cudaMalloc(&dv, heads * hd * 2));
+  CK(cudaMalloc(&dq, (size_t)B * QH * hd * 2)); CK(cudaMalloc(&dqo, (size_t)B * QH * hd * 2)); CK(cudaMalloc(&dout, (size_t)B * QH * hd * 2));
+  uint16_t *rqo = (uint16_t *)zeros((size_t)B * QH * hd * 2), *rout = (uint16_t *)zeros((size_t)B * QH * hd * 2);
+  // the copies' inputs and outputs: copy b is a batch of B rows, each row b's
+  std::vector<uint16_t *> cqkv(B), ck(B), cv(B), cq(B), cqo(B), cout(B);
+  std::vector<int *> clen(B);
+  for (int b = 0; b < B; ++b) {
+    CK(cudaMalloc(&cqkv[b], B * row * 2)); CK(cudaMalloc(&ck[b], heads * hd * 2)); CK(cudaMalloc(&cv[b], heads * hd * 2));
+    CK(cudaMalloc(&cq[b], (size_t)B * QH * hd * 2)); cqo[b] = (uint16_t *)zeros((size_t)B * QH * hd * 2); cout[b] = (uint16_t *)zeros((size_t)B * QH * hd * 2);
+    clen[b] = up(std::vector<int>(B, n0s[b]));
+  }
   int *dlen = up(n0s), *rlen = up(n0s);  // the batch's lengths; the rows' own, in the same array (row b at b)
   mlops_fbla_config lc = all, rc = one;
   lc.tokens = rc.tokens = cap;
@@ -1160,15 +1179,19 @@ static int run_batch_lengths(int cb, int fb, int QH, int KH, std::vector<int> n0
   CK(cudaMalloc(&scratch, sz)); CK(cudaMalloc(&rscratch, rsz));
   CK(cudaMemset(scratch, 0xFF, sz)); CK(cudaMemset(rscratch, 0xFF, rsz));  // (no initial contents required)
   mlops_fbla_cache wc = view(whole, 0);
-  const mlops_fbla_token tok{dqkv, dqkv + qg * D, dqkv + (qg + 1) * D, (int64_t)row, (int64_t)(qg + 2) * D, (int64_t)(qg + 2) * D, dqw, dkw, 1e-6f, dfreq, 0.f, dqo};
-  long differ = 0;
+  const mlops_fbla_token tok{dqkv, dqkv + qg * hd, dqkv + (qg + 1) * hd, (int64_t)row, (int64_t)(qg + 2) * hd, (int64_t)(qg + 2) * hd, dqw, dkw, 1e-6f, dfreq, 0.f, dqo};
+  long differ = 0, copies_differ = 0;
+  const double sqrt_n = sqrt((double)(*std::max_element(n0s.begin(), n0s.end()) + steps));  // (the longest sum)
+  double worst_share = 0;  // the largest distance from the row alone, as a share of what the noise allows
   auto fail_if = [&](int status) { if (status) { fprintf(stderr, "%s\n", mlops_fbla_last_error()); exit(1); } };
+  auto host16 = [&](const uint16_t *p, size_t n) { std::vector<uint16_t> v(n); CK(cudaMemcpy(v.data(), p, n * 2, cudaMemcpyDeviceToHost)); return v; };
   for (int s = 0; s < steps; ++s) {
-    const std::vector<uint16_t> h = randn(B * row, 2.f), kh = randn(heads * D, 2.f), vh = randn(heads * D, 2.f), qh = randn((size_t)B * QH * D, 1.5f);
+    const std::vector<uint16_t> h = randn(B * row, 2.f), kh = randn(heads * hd, 2.f), vh = randn(heads * hd, 2.f), qh = randn((size_t)B * QH * hd, 1.5f);
     CK(cudaMemcpy(dqkv, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dk, kh.data(), kh.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dv, vh.data(), vh.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dq, qh.data(), qh.size() * 2, cudaMemcpyHostToDevice));
+    const double atol = 1.05 * sqrt(2.0) * ldexp(1.0, -24) * sqrt_n * vmax;  // (the inputs of this step are drawn: vmax holds them and the earlier ones)
     mlops_fbla_config step = all, rstep = one, dec = all, rdec = one;
     dec.tokens = rdec.tokens = 1;  // *length does not yet count the appended token
     if (via_qkv) fail_if(mlops_fbla_qkv_at(&step, dlen, &tok, &wc, 0));
@@ -1176,69 +1199,89 @@ static int run_batch_lengths(int cb, int fb, int QH, int KH, std::vector<int> n0
     fail_if(mlops_fbla_decode_at(&dec, dlen, via_qkv ? dqo : dq, &wc, dout, scratch, sz, 0));
     for (int b = 0; b < B; ++b) {
       mlops_fbla_cache a = view(alone[b], 0);
-      const mlops_fbla_token t1{dqkv + b * row, dqkv + b * row + qg * D, dqkv + b * row + (qg + 1) * D, (int64_t)row, (int64_t)(qg + 2) * D, (int64_t)(qg + 2) * D,
-                                dqw, dkw, 1e-6f, dfreq, 0.f, rqo + (size_t)b * QH * D};
+      const mlops_fbla_token t1{dqkv + b * row, dqkv + b * row + qg * hd, dqkv + b * row + (qg + 1) * hd, (int64_t)row, (int64_t)(qg + 2) * hd, (int64_t)(qg + 2) * hd,
+                                dqw, dkw, 1e-6f, dfreq, 0.f, rqo + (size_t)b * QH * hd};
       if (via_qkv) fail_if(mlops_fbla_qkv_at(&rstep, rlen + b, &t1, &a, 0));
-      else fail_if(mlops_fbla_append_at(&rstep, rlen + b, dk + (size_t)b * KH * D, dv + (size_t)b * KH * D, &a, 0));
-      fail_if(mlops_fbla_decode_at(&rdec, rlen + b, via_qkv ? rqo + (size_t)b * QH * D : dq + (size_t)b * QH * D, &a, rout + (size_t)b * QH * D, rscratch, rsz, 0));
+      else fail_if(mlops_fbla_append_at(&rstep, rlen + b, dk + (size_t)b * KH * hd, dv + (size_t)b * KH * hd, &a, 0));
+      fail_if(mlops_fbla_decode_at(&rdec, rlen + b, via_qkv ? rqo + (size_t)b * QH * hd : dq + (size_t)b * QH * hd, &a, rout + (size_t)b * QH * hd, rscratch, rsz, 0));
+      // the batch of copies of row b: its inputs in every row
+      std::vector<uint16_t> uh(B * row), uk(heads * hd), uv(heads * hd), uq((size_t)B * QH * hd);
+      for (int x = 0; x < B; ++x) {
+        std::copy_n(h.begin() + b * row, row, uh.begin() + x * row);
+        std::copy_n(kh.begin() + (size_t)b * KH * hd, (size_t)KH * hd, uk.begin() + (size_t)x * KH * hd);
+        std::copy_n(vh.begin() + (size_t)b * KH * hd, (size_t)KH * hd, uv.begin() + (size_t)x * KH * hd);
+        std::copy_n(qh.begin() + (size_t)b * QH * hd, (size_t)QH * hd, uq.begin() + (size_t)x * QH * hd);
+      }
+      CK(cudaMemcpy(cqkv[b], uh.data(), uh.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(ck[b], uk.data(), uk.size() * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(cv[b], uv.data(), uv.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(cq[b], uq.data(), uq.size() * 2, cudaMemcpyHostToDevice));
+      mlops_fbla_cache u = view(copies[b], 0);
+      const mlops_fbla_token tu{cqkv[b], cqkv[b] + qg * hd, cqkv[b] + (qg + 1) * hd, (int64_t)row, (int64_t)(qg + 2) * hd, (int64_t)(qg + 2) * hd, dqw, dkw, 1e-6f, dfreq, 0.f, cqo[b]};
+      if (via_qkv) fail_if(mlops_fbla_qkv_at(&step, clen[b], &tu, &u, 0));
+      else fail_if(mlops_fbla_append_at(&step, clen[b], ck[b], cv[b], &u, 0));
+      fail_if(mlops_fbla_decode_at(&dec, clen[b], via_qkv ? cqo[b] : cq[b], &u, cout[b], scratch, sz, 0));
+      advance_rows<<<1, 32>>>(clen[b], B);
     }
     advance_rows<<<1, 32>>>(dlen, B);
     advance_rows<<<1, 32>>>(rlen, B);
     CK(cudaDeviceSynchronize());
-    std::vector<uint16_t> o((size_t)B * QH * D), ro(o.size());
-    CK(cudaMemcpy(o.data(), dout, o.size() * 2, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ro.data(), rout, ro.size() * 2, cudaMemcpyDeviceToHost));
-    // The decode's CTAs per KV head follow from the batch (the wave is filled by batch * kv_heads heads), so its sums regroup: the attention
-    // output agrees to a few BF16 ulps (tol > 0); q and the cache are exact.
-    auto rows_differing = [&](const char *what, float tol) {  // the first row that differs, named
-      for (int b = 0; b < B; ++b)
-        for (size_t i = (size_t)b * QH * D; i < (size_t)(b + 1) * QH * D; ++i) {
-          const float x = b2f(o[i]), y = b2f(ro[i]);
-          if (fabsf(x - y) > tol * std::max(fabsf(x), fabsf(y))) {
-            say("  step %d: %s of row %d differs (%g against %g)\n", s, what, b, x, y);
-            return 1;
-          }
-        }
-      return 0;
-    };
-    differ += rows_differing("the attention output", 1.f / 32);
-    if (via_qkv) {
-      CK(cudaMemcpy(o.data(), dqo, o.size() * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(ro.data(), rqo, ro.size() * 2, cudaMemcpyDeviceToHost));
-      differ += rows_differing("q", 0.f);
+    const size_t rn = (size_t)QH * hd;  // a row of the outputs
+    const std::vector<uint16_t> o = host16(dout, B * rn), ro = host16(rout, B * rn), oq = host16(dqo, B * rn), roq = host16(rqo, B * rn);
+    for (int b = 0; b < B; ++b) {
+      // against the row alone: q bit for bit. The attention output cannot be: the alone row's decode splits a KV head over other CTAs (they follow from the batch), so its
+      // float sums run in another order. What two orders of a sum of n products of |terms| <= A may differ by is the rounding noise of the sums, u sqrt(n) A each (u = 2^-24,
+      // the random walk of n roundings; A = the largest |V|: the output is a convex combination of V), sqrt(2) of that between the two, and 5% over it; the BF16 output adds
+      // the one ulp that a value on the edge of a rounding takes (2^-7 of it, at most).  An element near zero is thereby compared in the noise's units, not its own.
+      for (size_t i = b * rn; i < (b + 1) * rn; ++i) {
+        const double x = b2f(o[i]), y = b2f(ro[i]), allowed = ldexp(std::max(fabs(x), fabs(y)), -7) + atol;
+        worst_share = std::max(worst_share, fabs(x - y) / allowed);
+        if (fabs(x - y) > allowed) { say("  step %d: the attention output of row %d differs from the row alone at element %zu: %g against %g (allowed %.2e)\n", s, b, i - b * rn, x, y, allowed); ++differ; break; }
+      }
+      if (via_qkv && !std::equal(oq.begin() + b * rn, oq.begin() + (b + 1) * rn, roq.begin() + b * rn)) { say("  step %d: q of row %d differs from the row alone\n", s, b); ++differ; }
+      // against a batch of copies of the row: every row of it, bit for bit
+      const std::vector<uint16_t> uo = host16(cout[b], B * rn), uqo = host16(cqo[b], B * rn);
+      for (int x = 0; x < B; ++x) {
+        if (!std::equal(o.begin() + b * rn, o.begin() + (b + 1) * rn, uo.begin() + x * rn)) { say("  step %d: the attention output of row %d differs from the batch of its copies (row %d)\n", s, b, x); ++copies_differ; }
+        if (via_qkv && !std::equal(oq.begin() + b * rn, oq.begin() + (b + 1) * rn, uqo.begin() + x * rn)) { say("  step %d: q of row %d differs from the batch of its copies (row %d)\n", s, b, x); ++copies_differ; }
+      }
     }
   }
-  long bytes = 0;  // the caches after the last token, row by row
+  long bytes = 0;  // the caches after the last token, row by row: against the row alone and against every row of its copies
   auto host = [&](const void *p, size_t n) { std::vector<uint8_t> v(n); CK(cudaMemcpy(v.data(), p, n, cudaMemcpyDeviceToHost)); return v; };
   for (int b = 0; b < B; ++b) {
-    const mlops_fbla_cache w = view(whole, b), a = view(alone[b], 0);
-    const struct { const void *x, *y; size_t n; } parts[] = {{w.coarse, a.coarse, KH * cg * uc}, {w.fine, a.fine, KH * cg * uf}, {w.meta, a.meta, KH * cg * 1024},
-        {w.exact_sink_k, a.exact_sink_k, (size_t)KH * G * D * 2}, {w.exact_sink_v, a.exact_sink_v, (size_t)KH * G * D * 2},
-        {w.exact_open_k, a.exact_open_k, (size_t)KH * G * D * 2}, {w.exact_open_v, a.exact_open_v, (size_t)KH * G * D * 2}};
-    for (const auto &p : parts) bytes += host(p.x, p.n) != host(p.y, p.n);
+    const mlops_fbla_cache w = view(whole, b);
+    std::vector<mlops_fbla_cache> refs = {view(alone[b], 0)};
+    for (int x = 0; x < B; ++x) refs.push_back(view(copies[b], x));
+    for (const mlops_fbla_cache &a : refs) {
+      const struct { const void *x, *y; size_t n; } parts[] = {{w.coarse, a.coarse, KH * cg * uc}, {w.fine, a.fine, KH * cg * uf}, {w.meta, a.meta, KH * cg * um * 2},
+          {w.exact_sink_k, a.exact_sink_k, (size_t)KH * G * DT * 2}, {w.exact_sink_v, a.exact_sink_v, (size_t)KH * G * DT * 2},
+          {w.exact_open_k, a.exact_open_k, (size_t)KH * G * DT * 2}, {w.exact_open_v, a.exact_open_v, (size_t)KH * G * DT * 2}};
+      for (const auto &p : parts) bytes += host(p.x, p.n) != host(p.y, p.n);
+    }
   }
   std::vector<int> lens(B);
   CK(cudaMemcpy(lens.data(), dlen, B * 4, cudaMemcpyDeviceToHost));
   bool lens_ok = true;
   for (int b = 0; b < B; ++b) lens_ok &= lens[b] == n0s[b] + steps;
-  const bool ok = differ == 0 && bytes == 0 && lens_ok;
+  const bool ok = differ == 0 && copies_differ == 0 && bytes == 0 && lens_ok;
   std::string rows;
   for (int n : n0s) rows += (rows.empty() ? "" : ",") + std::to_string(n);
-  say("[%s] per-row lengths %d+%d B=%d heads %d/%d lengths %s + %d steps (%s): outputs differing %ld, cache parts differing %ld\n", ok ? "PASS" : "FAIL", cb, fb, B, QH, KH,
-      rows.c_str(), steps, via_qkv ? "qkv_at" : "append_at", differ, bytes);
-  for (const Store &s : [&] { std::vector<Store> v = alone; v.push_back(whole); return v; }())
+  say("[%s] per-row lengths %d+%d%s B=%d heads %d/%d lengths %s + %d steps (%s): outputs differing %ld (from the batch of copies: %ld; furthest from the row alone %.2f of the noise's allowance), cache parts differing %ld\n", ok ? "PASS" : "FAIL", cb, fb,
+      hd != 128 ? (" D=" + std::to_string(hd)).c_str() : "", B, QH, KH, rows.c_str(), steps, via_qkv ? "qkv_at" : "append_at", differ, copies_differ, worst_share, bytes);
+  for (const Store &s : [&] { std::vector<Store> v = alone; v.insert(v.end(), copies.begin(), copies.end()); v.push_back(whole); return v; }())
     for (void *p : {(void *)s.c, (void *)s.f, (void *)s.m, (void *)s.e}) cudaFree(p);
   for (void *p : {(void *)dfreq, (void *)dqw, (void *)dkw, (void *)dqkv, (void *)dk, (void *)dv, (void *)dq, (void *)dqo, (void *)dout, (void *)rqo, (void *)rout,
                   (void *)dlen, (void *)rlen, scratch, rscratch}) cudaFree(p);
+  for (int b = 0; b < B; ++b)
+    for (void *p : {(void *)cqkv[b], (void *)ck[b], (void *)cv[b], (void *)cq[b], (void *)cqo[b], (void *)cout[b], (void *)clen[b]}) cudaFree(p);
   return !ok;
 }
 
 int main() {
   std::vector<std::function<int()>> jobs;
-  int dim = 128;  // the head dimension of the jobs added next
+  int dim = 128, hdv = 0;  // the head dimension of the jobs added next: the build's, and the caller's rows' (0: the build's)
   const auto add = [&](std::function<int()> fn, bool strided = false, bool images = false) {
-    const int d = dim;
-    jobs.push_back([=] { g_strided = strided; g_images = images; DT = d; return fn(); });
+    const int d = dim, h = hdv;
+    jobs.push_back([=] { g_strided = strided; g_images = images; DT = d; HD = h; const int f = fn(); HD = 0; return f; });
   };
   const bool tc = tc_prefill();
   for (int fmt = 0; fmt < 2; ++fmt) {
@@ -1337,97 +1380,101 @@ int main() {
     add([=] { return run_device_length(cb, fb, 1, 16, 8, 120, 280, 3e-4f, 44); }, true);
     add([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, 54); }, true);
   }
-  // The wider heads (a multiple of 128 channels: halves that share the softmax), the dimensions this build of the library has: decode over caches the host
-  // packs (every geometry class: MHA, GQA 2 / 4 as virtual heads of two queries, 8, odd ratios), the device length, the strides.
-  for (const int d : {256}) {
-    if (!mlops_fbla_head_dim_supported(d)) continue;
-    dim = d;
+  // The other head dimensions. A job has the build's dimension (`dim`, a multiple of 128: halves that share the softmax) and the channels of the caller's rows (`hdv`;
+  // 0: the build's own, else a multiple of 8, at most 128 below the build's, the cache's channels past it 0). Three tiers: 256 and the sizes a model has (every kind of
+  // case: decode over caches the host packs, in every geometry class, the prefill, the device length, the rows' lengths, the output layout, the fused step input), the rest
+  // of the multiples of 8 (a cheap one of each, for the mappings that depend on the size: the lanes past the head, the last 16-channel slice of the merge, the rotation's pairs).
+  const auto suite = [&](int dp, int hd, int tier) {  // tier 0: the build's own dimension, 1: a size with every kind of case, 2: the cheap sweep
+    dim = dp;
+    hdv = hd == dp ? 0 : hd;
+    const unsigned s = 100 * (unsigned)(hd / 8);  // (seeds differ by size)
+    const bool tcw = tc_prefill(dp);
     for (int fmt = 0; fmt < 2; ++fmt) {
       const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-      add([=] { return run(cb, fb, 1, 2, 2, 384, 1e-2f, 101); });      // MHA, one closed group
-      add([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, 102); });     // GQA 2, open group of 104 tokens
-      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 103); });     // GQA 4 (2 x 2), batch 2
-      add([=] { return run(cb, fb, 1, 16, 8, 20000, 3e-4f, 104); });   // Qwen3 geometry, long context
-      add([=] { return run(cb, fb, 1, 4, 2, 2048, 0.f, 105); });       // format default tau
-      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e30f, 106); });     // nothing refined
-      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e-30f, 107); });    // everything refined
-      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 108, 8192); });  // a cache laid out for 8192 tokens, 3000 filled
-      add([=] { return run(cb, fb, 1, 8, 2, 2048, 1e-30f, 111); });    // GQA 4, everything refined
-      add([=] { return run(cb, fb, 1, 16, 2, 3000, 1e-3f, 113); });    // GQA 8 (4 x 2)
-      add([=] { return run(cb, fb, 1, 10, 2, 3000, 1e-3f, 115); });    // GQA 5 (5 x 1)
-      add([=] { return run(cb, fb, 1, 12, 2, 2048, 1e-3f, 117); });    // GQA 6 (3 x 2)
-      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 103); }, true);   // strided
-      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 108, 8192); }, true);
-      for (int images = 0; images < (tc_prefill(d) ? 2 : 1); ++images) {  // the prefill (tensor cores on sm_80+, with and without persistent images)
-        const bool im = images;
-        add([=] { return run_prefill(cb, fb, 1, 2, 2, 100, 121, {100}); }, false, im);                    // inside the first group
-        add([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, 122, {1000}); }, false, im);                  // one chunk, open group of 104
-        add([=] { return run_prefill(cb, fb, 2, 8, 2, 2048, 123, {300, 212, 128, 1, 1407}); }, false, im);  // chunk edges on and off groups
-        add([=] { return run_prefill(cb, fb, 1, 16, 8, 4096, 124, {1024, 1024, 2048}); }, false, im);    // Qwen3 geometry
-        add([=] { return run_prefill(cb, fb, 1, 8, 2, 3000, 126, {700, 2300}); }, false, im);            // GQA 4
-        add([=] { return run_prefill(cb, fb, 1, 16, 2, 3000, 129, {1100, 1900}); }, false, im);          // GQA 8
-        add([=] { return run_prefill(cb, fb, 1, 6, 2, 2000, 130, {700, 1300}); }, false, im);            // GQA 3
-        add([=] { return run_prefill(cb, fb, 1, 2, 2, 2000, 127, {1, 1, 254, 1744}, true); }, false, im);  // append only
-        add([=] { return run_prefill_at(cb, fb, 1, 4, 2, 1000, {300, 212, 128, 1, 1407}, 162); }, false, im);  // chunk edges on and off groups
-        add([=] { return run_prefill_at(cb, fb, 2, 8, 2, 2048, {512, 512, 700, 330}, 163); }, false, im);   // GQA 4, batch 2
-        add([=] { return run_prefill_at(cb, fb, 1, 2, 2, 2000, {1, 1, 254, 1744}, 166, true); }, false, im);  // append only
+      if (tier == 2) {
+        add([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, s + 1); });                   // GQA 2, open group of 104 tokens
+        add([=] { return run(cb, fb, 2, 8, 2, 2048, 1e-3f, s + 2); });                   // GQA 4, batch 2
+        add([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, s + 3, {1000}); });
+        add([=] { return run_prefill(cb, fb, 1, 2, 2, 1000, s + 4, {1, 1, 254, 744}, true); }, false, false);  // append only
+        add([=] { return run_qkv(cb, fb, 1, 8, 2, 120, 150, true, s + 5); });
+        continue;
       }
-    }
-    for (int fmt = 0; fmt < 2; ++fmt) {  // the fused step input: across group edges, from the sink, GQA 1 / 2 / 4, norm or not
-      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-      add([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, 151); });
-      add([=] { return run_qkv(cb, fb, 2, 8, 2, 0, 300, true, 152); });
-      add([=] { return run_qkv(cb, fb, 1, 2, 2, 1000, 150, false, 153); });
+      add([=] { return run(cb, fb, 1, 2, 2, 384, 1e-2f, s + 1); });      // MHA, one closed group
+      add([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, s + 2); });     // GQA 2, open group of 104 tokens
+      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, s + 3); });     // GQA 4 (2 x 2 at 256), batch 2
+      add([=] { return run(cb, fb, 1, 16, 8, 20000, 3e-4f, s + 4); });   // Qwen3 geometry, long context
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 0.f, s + 5); });       // format default tau
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e30f, s + 6); });     // nothing refined
+      add([=] { return run(cb, fb, 1, 4, 2, 2048, 1e-30f, s + 7); });    // everything refined
+      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, s + 8, 8192); });  // a cache laid out for 8192 tokens, 3000 filled
+      add([=] { return run(cb, fb, 1, 8, 2, 2048, 1e-30f, s + 9); });    // GQA 4, everything refined
+      add([=] { return run(cb, fb, 1, 16, 2, 3000, 1e-3f, s + 10); });   // GQA 8
+      add([=] { return run(cb, fb, 1, 10, 2, 3000, 1e-3f, s + 11); });   // GQA 5 (5 x 1)
+      add([=] { return run(cb, fb, 1, 12, 2, 2048, 1e-3f, s + 12); });   // GQA 6 (3 x 2)
+      add([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, s + 3); }, true);   // strided
+      add([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, s + 8, 8192); }, true);
+      for (int images = 0; images < (tcw ? 2 : 1); ++images) {  // the prefill (tensor cores where the card has them, with and without persistent images)
+        const bool im = images;
+        add([=] { return run_prefill(cb, fb, 1, 2, 2, 100, s + 21, {100}); }, false, im);                    // inside the first group
+        add([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, s + 22, {1000}); }, false, im);                  // one chunk, open group of 104
+        add([=] { return run_prefill(cb, fb, 2, 8, 2, 2048, s + 23, {300, 212, 128, 1, 1407}); }, false, im);  // chunk edges on and off groups
+        add([=] { return run_prefill(cb, fb, 1, 16, 8, 4096, s + 24, {1024, 1024, 2048}); }, false, im);    // Qwen3 geometry
+        add([=] { return run_prefill(cb, fb, 1, 8, 2, 3000, s + 26, {700, 2300}); }, false, im);            // GQA 4
+        add([=] { return run_prefill(cb, fb, 1, 16, 2, 3000, s + 29, {1100, 1900}); }, false, im);          // GQA 8
+        add([=] { return run_prefill(cb, fb, 1, 6, 2, 2000, s + 30, {700, 1300}); }, false, im);            // GQA 3
+        add([=] { return run_prefill(cb, fb, 1, 2, 2, 2000, s + 27, {1, 1, 254, 1744}, true); }, false, im);  // append only
+        add([=] { return run_prefill_at(cb, fb, 1, 4, 2, 1000, {300, 212, 128, 1, 1407}, s + 62); }, false, im);  // chunk edges on and off groups
+        add([=] { return run_prefill_at(cb, fb, 2, 8, 2, 2048, {512, 512, 700, 330}, s + 63); }, false, im);   // GQA 4, batch 2
+        add([=] { return run_prefill_at(cb, fb, 1, 2, 2, 2000, {1, 1, 254, 1744}, s + 66, true); }, false, im);  // append only
+      }
+      add([=] { return run_prefill_at(cb, fb, 1, 4, 2, 1000, {300, 212, 128, 1, 1407}, s + 67); }, true);
+      // the device length (decode_at, append_at in a graph), the batch rows' own lengths, the token-major output: the same as the 128-channel cases
+      add([=] { return run_device_length(cb, fb, 1, 16, 8, 120, 280, 3e-4f, s + 41); });
+      add([=] { return run_device_length(cb, fb, 2, 8, 2, 1, 300, 1e-3f, s + 42); });
+      add([=] { return run_device_length(cb, fb, 1, 10, 2, 120, 150, 1e-3f, s + 46); });  // GQA 5
+      add([=] { return run_device_length(cb, fb, 1, 16, 8, 120, 280, 3e-4f, s + 44); }, true);
+      if (tier == 0) {  // (the rest of the 128-channel cases, for the build's own dimension)
+        add([=] { return run_device_length(cb, fb, 1, 2, 2, 1000, 150, 1e-2f, s + 43); });
+        add([=] { return run_device_length(cb, fb, 1, 16, 2, 120, 280, 1e-3f, s + 45); });  // GQA 8: virtual heads at the device length
+      }
+      for (bool qkv : {true, false}) {
+        add([=] { return run_batch_lengths(cb, fb, 8, 2, {127, 255, 1000}, 6, qkv, s + 31); });  // GQA 4; rows closing a group at different steps
+        add([=] { return run_batch_lengths(cb, fb, 16, 2, {2000, 129, 4000, 63}, 4, qkv, s + 33); });  // GQA 8: virtual KV heads
+        if (tier == 0) {
+          add([=] { return run_batch_lengths(cb, fb, 2, 2, {1, 300}, 5, qkv, s + 32); });          // MHA
+          add([=] { return run_batch_lengths(cb, fb, 16, 2, {2000}, 4, qkv, s + 34); });           // (one row: the batched run is the row's own)
+        }
+      }
+      add([=] { return run_out_layout(cb, fb, 4, 2, 0, 200, 300, s + 21); });
+      add([=] { return run_out_layout(cb, fb, 16, 8, 1000, 100, 160, s + 22); });
+      if (tier == 0) {
+        add([=] { return run_out_layout(cb, fb, 6, 2, 129, 1, 64, s + 23); });
+        add([=] { return run_out_layout(cb, fb, 32, 8, 300, 17, 40, s + 24); });
+      }
+      // the fused step input: across group edges, from the sink, GQA 1 / 2 / 4, norm or not
+      add([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, s + 51); });
+      add([=] { return run_qkv(cb, fb, 2, 8, 2, 0, 300, true, s + 52); });
+      add([=] { return run_qkv(cb, fb, 1, 2, 2, 1000, 150, false, s + 53); });
     }
     for (bool norm : {true, false}) {  // a prefill chunk's inputs
-      add([=] { return run_qkv_chunk(2, 2, 0, 37, 40, norm, 111); });
-      add([=] { return run_qkv_chunk(16, 8, 1000, 64, 64, norm, 112); });
-      add([=] { return run_qkv_chunk(6, 2, 4097, 9, 40, norm, 114); });
+      if (tier == 2) { if (norm) add([=] { return run_qkv_chunk(6, 2, 129, 9, 40, true, s + 6); }); continue; }
+      add([=] { return run_qkv_chunk(2, 2, 0, 37, 40, norm, s + 11); });
+      add([=] { return run_qkv_chunk(16, 8, 1000, 64, 64, norm, s + 12); });
+      add([=] { return run_qkv_chunk(6, 2, 4097, 9, 40, norm, s + 14); });
+      add([=] { return run_qkv_chunk(32, 8, 129, 1, 24, norm, s + 13); });
     }
     dim = 128;
-  }
-  // The smaller heads (a multiple of 8 below a dimension of the library; the rows of the caller's tensors have hd channels, the cache the dimension's with 0
-  // channels past hd): decode first
-  for (const int hd : {16, 32, 64, 72, 80, 96, 120, 136, 192, 248}) {
-    const int dp = hd <= 128 ? 128 : 256;
-    if (!mlops_fbla_head_dim_supported(hd)) continue;
-    dim = dp;
-    const auto small = [&](std::function<int()> fn, bool strided = false, bool images = false) {
-      const int dpc = dp;
-      jobs.push_back([=] { g_strided = strided; g_images = images; DT = dpc; HD = hd; const int f = fn(); HD = 0; return f; });
-    };
-    for (int fmt = 0; fmt < 2; ++fmt) {
-      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-      small([=] { return run(cb, fb, 1, 2, 2, 384, 1e-2f, 201); });
-      small([=] { return run(cb, fb, 1, 4, 2, 1000, 3e-3f, 202); });
-      small([=] { return run(cb, fb, 2, 8, 2, 4096, 1e-3f, 203); });
-      small([=] { return run(cb, fb, 1, 16, 8, 20000, 3e-4f, 204); });
-      small([=] { return run(cb, fb, 1, 4, 2, 2048, 1e-30f, 207); });
-      small([=] { return run(cb, fb, 1, 4, 2, 3000, 1e-3f, 208, 8192); });
-    }
-    for (int images = 0; images < (tc_prefill(dp) ? 2 : 1); ++images) {  // the prefill (tensor cores where the card has them), appends
-      const bool im = images;
-      for (int fmt = 0; fmt < 2; ++fmt) {
-        const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-        small([=] { return run_prefill(cb, fb, 1, 2, 2, 100, 221, {100}); }, false, im);
-        small([=] { return run_prefill(cb, fb, 1, 4, 2, 1000, 222, {1000}); }, false, im);
-        small([=] { return run_prefill(cb, fb, 2, 8, 2, 2048, 223, {300, 212, 128, 1, 1407}); }, false, im);
-        small([=] { return run_prefill(cb, fb, 1, 16, 8, 4096, 224, {1024, 1024, 2048}); }, false, im);
-        small([=] { return run_prefill(cb, fb, 1, 2, 2, 2000, 227, {1, 1, 254, 1744}, true); }, false, im);  // append only
-      }
-    }
-    for (int fmt = 0; fmt < 2; ++fmt) {  // the fused step input and a prefill chunk's inputs
-      const int cb = fmt ? 4 : 3, fb = fmt ? 2 : 3;
-      small([=] { return run_qkv(cb, fb, 1, 32, 8, 120, 280, true, 251); });
-      small([=] { return run_qkv(cb, fb, 2, 8, 2, 0, 300, true, 252); });
-      small([=] { return run_qkv(cb, fb, 1, 2, 2, 1000, 150, false, 253); });
-    }
-    for (bool norm : {true, false}) {
-      small([=] { return run_qkv_chunk(2, 2, 0, 37, 40, norm, 211); });
-      small([=] { return run_qkv_chunk(16, 8, 1000, 64, 64, norm, 212); });
-      small([=] { return run_qkv_chunk(6, 2, 4097, 9, 40, norm, 214); });
-    }
-    dim = 128;
+    hdv = 0;
+  };
+  // the dimensions of the library (the build's own: every kind of case), then the sizes a head has in the models (every kind), then every other multiple of 8
+  // that a build holds
+  for (const int d : {256})
+    if (mlops_fbla_head_dim_supported(d)) suite(d, d, 0);
+  for (const int hd : {8, 16, 32, 64, 72, 80, 96, 120, 136, 192, 248})
+    if (mlops_fbla_head_dim_supported(hd)) suite(hd <= 128 ? 128 : 256, hd, 1);
+  for (int hd = 8; hd < 256; hd += 8) {
+    const bool listed = hd == 8 || hd == 16 || hd == 32 || hd == 64 || hd == 72 || hd == 80 || hd == 96 || hd == 120 || hd == 136 || hd == 192 || hd == 248 || hd == 128;
+    if (!listed && mlops_fbla_head_dim_supported(hd)) suite(hd <= 128 ? 128 : 256, hd, 2);
   }
   std::vector<std::string> reports(jobs.size());
   std::vector<int> failed(jobs.size(), 0);
