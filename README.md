@@ -137,6 +137,61 @@ The build compiles for the GPUs visible at build time, for all of sm_50..sm_90 i
 `MLOPS_ARCHS="61 89"`; mlops-optimizers needs nvcc 12.1+ for sm_89 (its FP8 `cvt`). Other variables
 (`MAX_JOBS`, `MLOPS_CCBIN`, `CUDA_HOME`): [`build/torch_ext.py`](build/torch_ext.py).
 
+### Experimental RTX 5090 / sm_120 compatibility (opt-in)
+
+This is a PTX JIT experiment, **not native Blackwell support or a tested performance
+claim**. `EXPERIMENTAL_SM120_PTX=1` overrides GPU detection and all architecture
+lists with **sm_89 SASS plus compute_89 PTX**, in both Python and Makefile builds
+(including native tests). Nothing targets sm_120. Without the switch, the existing
+sm_50..sm_90 support and filtering are unchanged. Other switch values do not opt in.
+
+Requires nvcc **12.1+**, an NVIDIA driver able to JIT that toolkit's PTX on the GPU,
+and a CUDA PyTorch build that actually supports the RTX 5090. Build and install
+**nvfp4effma with its matching experimental patch and the same switch first**:
+QATLinear's quantization, forward GEMM and backward dequantization use that library.
+A stock prebuilt nvfp4effma wheel may reject sm_120 or lack PTX. E5M2EffMA headers
+are **not** required in this mode: compute_89 selects the native FP8 cvt codec in
+`qat_codec.cuh`, not the pre-sm_89 software codec.
+
+```sh
+# After rebuilding/installing the patched nvfp4effma in this environment:
+export EXPERIMENTAL_SM120_PTX=1
+python -m pip install ./optimizers/python --no-build-isolation --no-deps --no-cache-dir -v
+# C/CUDA builds (NVFP4EFFMA_DIR / NVFP4EFFMA_LIB may point to a patched checkout):
+make -C optimizers lib ARCHS=native
+make -C optimizers test qat
+```
+
+A build-configuration stamp invalidates stale Makefile objects when switching the
+mode (also for an explicitly reused OBJDIR). Python extensions relink after their
+static archive changes. To revert an installed experimental wheel, unset the
+switch and rebuild/reinstall it on a normally supported GPU or specify MLOPS_ARCHS.
+Do not reuse an unrelated prebuilt dependency archive without checking its PTX.
+
+Check embedded PTX with `cuobjdump --list-ptx <extension.so>` and/or
+`cuobjdump --dump-ptx <extension.so>`: expect `.target sm_89`. Run the end-to-end
+smoke test on the actual GPU, then repeat in a **new process** with
+`CUDA_FORCE_PTX_JIT=1` to exercise retained PTX. Forced JIT also applies to PyTorch
+and all other CUDA libraries: a failure there is not evidence that this extension
+lacks PTX. Keep the switch set at runtime for the patched dependency's opt-in guard.
+
+### Native sm_100+ / sm_120 build (opt-in)
+
+`EXPERIMENTAL_NATIVE_SM120=1` accepts the sm_100+ targets this nvcc can generate (`nvcc --list-gpu-code`) in
+`ARCHS` / `TEST_ARCH` and `MLOPS_ARCHS` / `TORCH_CUDA_ARCH_LIST`, next to sm_50..sm_90, as native SASS. The kernels have
+no sm_100+-only code: their sm_89+ paths (native FP8 `cvt`) apply. Build nvfp4effma with its own
+`EXPERIMENTAL_NATIVE_SM120=1` first. The switch and `EXPERIMENTAL_SM120_PTX=1` are alternatives.
+
+```sh
+export EXPERIMENTAL_NATIVE_SM120=1
+MLOPS_ARCHS="89 120" python -m pip install ./optimizers/python --no-build-isolation --no-deps --no-cache-dir
+make -C optimizers test qat ARCHS=native
+```
+
+Checked on an RTX PRO 4500 Blackwell (sm_120, CUDA 13.0): `make -C optimizers test qat`,
+`optimizers/python/tests/test_optim.py` (torch 2.14) and `test_reference.py`. GPU-free policy tests:
+`python -m unittest discover -s build/tests`.
+
 ## Build and test (C / CUDA)
 
 Every package has its own Makefile; the one at the root runs a target in each of them (`PKGS`):

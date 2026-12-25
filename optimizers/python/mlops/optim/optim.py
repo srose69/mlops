@@ -158,7 +158,7 @@ class _NVFP4LinearFn(torch.autograd.Function):
                 xa = (xq.float().view(-1, k // 16, 16) * xs.view(-1, k // 16, 1)).view(-1, k)
             else:
                 xa = ctx.xq.dequantize(torch.float32)
-                del ctx.xq
+                ctx.xq = None  # assignment, not del: Dynamo (torch.compile fullgraph) does not trace __delattr__ on a ctx
             grad_q = _linear_wgrad(layer, gy2, xa, chunk_rows) if chunked else _deliver_grad(layer, gy2.t() @ xa)
             del xa
         if ctx.needs_input_grad[0]:
@@ -403,7 +403,7 @@ class _GroupedNVFP4LinearFn(torch.autograd.Function):
             else:
                 (seg,) = ctx.saved_tensors
                 xa = ctx.xq.dequantize(torch.float32)
-                del ctx.xq
+                ctx.xq = None  # assignment, not del: Dynamo (torch.compile fullgraph) does not trace __delattr__ on a ctx
             grad_q = (_grouped_wgrad(layer, gy2, xa, seg, c) if chunked else
                       _deliver_grad(layer, torch.ops.mlops_optim.grouped_wgrad(gy2, xa, seg, g)))
             del xa

@@ -40,13 +40,13 @@ $(1):
 endef
 OBJDIR ?= out/obj
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS)))
-$(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH)))
+$(eval $(call LIBRARY,out/native,$(TEST_GENCODE)))
 out/libmlops_attention.a: $(OBJDIR)/libmlops_attention.a
 	cp $< $@
 # libmlops_attention.a for $(ARCHS) (default: every architecture sm_61..sm_90)
 lib: out/libmlops_attention.a
 
-NATIVE_FLAGS = $(FLAGS) -arch=sm_$(TEST_ARCH)
+NATIVE_FLAGS = $(FLAGS) $(TEST_GENCODE)
 # ---- tests and benchmark (local architecture) ----------------------------------------------------
 # A program's object compiles beside the library's (they do not depend on each other); the link waits for both.
 out/native/test_fbla.o: fbla/tests/test_fbla.cu $(HDRS) | out/native
@@ -97,3 +97,6 @@ clean:
 	rm -rf out
 
 .PHONY: all lib test-bin bench-bin test run-test_fbla run-test_items bench install clean
+
+LIB_CONFIG_NAME := mlops_attention
+$(eval $(call track_build_config,out/native/test_fbla.o out/native/test_items.o out/native/bench_fbla.o out/test_fbla out/test_items out/bench_fbla))

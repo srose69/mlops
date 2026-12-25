@@ -28,7 +28,7 @@ $(1):
 endef
 OBJDIR ?= out/obj
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS)))
-$(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH)))
+$(eval $(call LIBRARY,out/native,$(TEST_GENCODE)))
 out/libmlops_positional.a: $(OBJDIR)/libmlops_positional.a
 	cp $< $@
 # libmlops_positional.a for $(ARCHS) (default: every architecture sm_50..sm_90; SASS only)
@@ -41,7 +41,7 @@ accuracy:
 	$(RUN) $(PYTHON) bench/bench_rope_accuracy.py
 
 out/test_rope: rope/tests/test_rope.cu out/native/libmlops_positional.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $< out/native/libmlops_positional.a
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $< out/native/libmlops_positional.a
 test-bin: out/test_rope
 # mlops_rope against a double-precision reference and Hugging Face's arithmetic (GPU $(GPU))
 test: out/test_rope
@@ -60,3 +60,6 @@ clean:
 	rm -rf out
 
 .PHONY: all lib test-bin test bench accuracy install clean
+
+LIB_CONFIG_NAME := mlops_positional
+$(eval $(call track_build_config,out/test_rope))

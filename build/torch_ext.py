@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 SUPPORTED = [50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90]  # GPUs without native FP4
+NATIVE_FP4 = [100, 101, 103, 110, 120, 121]  # accepted only with EXPERIMENTAL_NATIVE_SM120=1
 RELEASES = {"nvfp4effma": "https://github.com/srose69/nvfp4effma/releases",
             "e5m2effma": "https://github.com/srose69/e5m2effma/releases"}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,8 +32,39 @@ def nvcc_version(cuda_home):
     return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
+def toolkit_codes(cuda_home):
+    """The sm_XY targets this nvcc can generate (nvcc --list-gpu-code), as integers."""
+    out = subprocess.check_output([os.path.join(cuda_home, "bin", "nvcc"), "--list-gpu-code"], text=True)
+    return {int(m) for m in re.findall(r"sm_(\d+)", out)}
+
+
 def target_archs(name, cuda_home, sm89_fp8=False):
     """sm89_fp8: the package uses sm_89's FP8 cvt (PTX ISA 8.1): sm_89 is dropped with an nvcc older than 12.1."""
+    # Deliberately a single virtual target, even with no visible GPU, a mixed-GPU
+    # host, or explicit *ARCH* variables. PTX, not sm_89 SASS, runs on sm_120.
+    # Keep the old filtering and dependency selection completely unchanged otherwise.
+    native = os.environ.get("EXPERIMENTAL_NATIVE_SM120") == "1"
+    if native and os.environ.get("EXPERIMENTAL_SM120_PTX") == "1":
+        fail(name, "EXPERIMENTAL_SM120_PTX=1 and EXPERIMENTAL_NATIVE_SM120=1 are alternatives: set one")
+    supported = list(SUPPORTED)
+    if native:
+        if cuda_home is None:
+            fail(name, "CUDA toolkit not found; set CUDA_HOME")
+        codes = toolkit_codes(cuda_home)
+        supported += [a for a in NATIVE_FP4 if a in codes]
+        print(f"{name}: EXPERIMENTAL_NATIVE_SM120=1: native SASS also for sm_{', sm_'.join(str(a) for a in NATIVE_FP4 if a in codes)}",
+              file=sys.stderr)
+    if os.environ.get("EXPERIMENTAL_SM120_PTX") == "1":
+        if cuda_home is None:
+            fail(name, "CUDA toolkit not found; set CUDA_HOME")
+        version = nvcc_version(cuda_home)
+        if version < (12, 1):
+            fail(name, "EXPERIMENTAL_SM120_PTX=1 requires nvcc 12.1+ for compute_89 FP8 cvt "
+                 f"(found {version[0]}.{version[1]})")
+        print(f"{name}: EXPERIMENTAL sm_120 compatibility: sm_89 + compute_89 PTX only; "
+              "overrides MLOPS_ARCHS / TORCH_CUDA_ARCH_LIST and GPU detection; not native sm_120 support",
+              file=sys.stderr)
+        return [89]
     import torch
     # MLOPS_ARCHS="61 89" or TORCH_CUDA_ARCH_LIST="6.1;8.9"; default: the GPUs visible to PyTorch, or all of sm_50..sm_90 if none is
     env = os.environ.get("MLOPS_ARCHS") or os.environ.get("TORCH_CUDA_ARCH_LIST")
@@ -48,11 +80,11 @@ def target_archs(name, cuda_home, sm89_fp8=False):
         archs = {10 * a + b for a, b in (torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count()))}
         source = "visible GPUs"
     else:
-        archs, source = set(SUPPORTED), "default (no GPU visible)"
-    dropped = sorted(a for a in archs if a not in SUPPORTED)
+        archs, source = set(supported), "default (no GPU visible)"
+    dropped = sorted(a for a in archs if a not in supported)
     if dropped:
         print(f"{name}: skipping sm_{', sm_'.join(map(str, dropped))} (native FP4 or unsupported)", file=sys.stderr)
-    archs = sorted(a for a in archs if a in SUPPORTED)
+    archs = sorted(a for a in archs if a in supported)
     if sm89_fp8 and 89 in archs and nvcc_version(cuda_home) < (12, 1):
         print("%s: skipping sm_89: its FP8 cvt needs nvcc 12.1+ (PTX ISA 8.1), found %d.%d" % ((name,) + nvcc_version(cuda_home)),
               file=sys.stderr)
@@ -104,6 +136,8 @@ def make_build(name, pkg_dir, lib, archs, deps):
             objdir = os.path.abspath(os.environ.get("MLOPS_OBJDIR") or os.path.join(self.build_temp, f"lib{lib}"))
             cmd = ["make", "-C", pkg_dir, f"OBJDIR={objdir}", f"ARCHS={' '.join(map(str, archs))}",
                    f"CUDA_HOME={CUDA_HOME}", f"{objdir}/lib{lib}.a"] + [f"{k}={v}" for k, v in deps.items() if v]
+            if os.environ.get("EXPERIMENTAL_NATIVE_SM120") == "1":
+                cmd.append("EXPERIMENTAL_NATIVE_SM120=1")
             if os.environ.get("MLOPS_CCBIN"):
                 cmd.append(f"CCBIN={os.environ['MLOPS_CCBIN']}")
             if os.environ.get("MAX_JOBS"):
@@ -111,7 +145,11 @@ def make_build(name, pkg_dir, lib, archs, deps):
             print(" ".join(cmd), file=sys.stderr)
             subprocess.check_call(cmd)
             for ext in self.extensions:
-                ext.extra_objects.append(os.path.join(objdir, f"lib{lib}.a"))
+                archive = os.path.join(objdir, f"lib{lib}.a")
+                ext.extra_objects.append(archive)
+                # setuptools' up-to-date check does not track extra_objects. A
+                # rebuilt archive (e.g. SASS -> PTX) must also relink the extension.
+                ext.depends = list(ext.depends or []) + [archive]
             super().run()
 
     if CUDA_HOME is None:
