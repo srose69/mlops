@@ -39,7 +39,7 @@ $(1):
 endef
 OBJDIR ?= out/obj
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS)))
-$(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH)))
+$(eval $(call LIBRARY,out/native,$(TEST_GENCODE)))
 out/libmlops_vocab.a: $(OBJDIR)/libmlops_vocab.a
 	cp $< $@
 # libmlops_vocab.a for $(ARCHS) (default: every architecture sm_50..sm_90; SASS only)
@@ -47,21 +47,21 @@ lib: out/libmlops_vocab.a
 
 # A program's object compiles beside the library's (they do not depend on each other); the link waits for both.
 out/native/test_sample.o: sample/tests/test_sample.cu $(HEADERS_ALL) | out/native
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -c -o $@ $<
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -c -o $@ $<
 out/native/test_lm_head.o: lm_head/tests/test_lm_head.cu $(HEADERS_ALL) | out/native
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -c -o $@ $<
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -c -o $@ $<
 out/native/test_items.o: common/tests/test_items.cu $(HEADERS_ALL) | out/native
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -DVOCAB_INCLUDE='"$(CURDIR)/include"' -DCUDA_INCLUDE='"$(CUDA_HOME)/include"' -c -o $@ $<
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -DVOCAB_INCLUDE='"$(CURDIR)/include"' -DCUDA_INCLUDE='"$(CUDA_HOME)/include"' -c -o $@ $<
 out/native/test_embed.o: embed/tests/test_embed.cu $(HEADERS_ALL) | out/native
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -c -o $@ $<
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -c -o $@ $<
 out/test_sample: out/native/test_sample.o out/native/libmlops_vocab.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $^
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $^
 out/test_lm_head: out/native/test_lm_head.o out/native/libmlops_vocab.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $^
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $^
 out/test_items: out/native/test_items.o out/native/libmlops_vocab.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $^ -lnvrtc -lcuda
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $^ -lnvrtc -lcuda
 out/test_embed: out/native/test_embed.o out/native/libmlops_vocab.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $^
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $^
 test-bin: out/test_sample out/test_lm_head out/test_embed out/test_items
 # mlops_embed, mlops_lm_head and mlops_sample against host emulations (GPU $(GPU)); the programs run together, each one's report printed whole
 MAKEFLAGS += -Otarget
@@ -92,3 +92,6 @@ clean:
 	rm -rf out
 
 .PHONY: all lib test-bin test run-test_embed run-test_items run-test_sample run-test_lm_head bench install clean
+
+LIB_CONFIG_NAME := mlops_vocab
+$(eval $(call track_build_config,out/native/test_sample.o out/native/test_lm_head.o out/native/test_embed.o out/native/test_items.o out/test_sample out/test_lm_head out/test_embed out/test_items))

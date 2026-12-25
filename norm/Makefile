@@ -28,16 +28,16 @@ $(1):
 endef
 OBJDIR ?= out/obj
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS)))
-$(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH)))
+$(eval $(call LIBRARY,out/native,$(TEST_GENCODE)))
 out/libmlops_norm.a: $(OBJDIR)/libmlops_norm.a
 	cp $< $@
 # libmlops_norm.a for $(ARCHS) (default: every architecture sm_50..sm_90; SASS only)
 lib: out/libmlops_norm.a
 
 out/test_norm: layer/tests/test_norm.cu out/native/libmlops_norm.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -o $@ $< out/native/libmlops_norm.a $(NVFP4_LINK)
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -o $@ $< out/native/libmlops_norm.a $(NVFP4_LINK)
 out/test_items: layer/tests/test_items.cu $(LAYER_H) out/native/libmlops_norm.a
-	$(NVCC) $(FLAGS) -arch=sm_$(TEST_ARCH) -DNORM_INCLUDE='"$(CURDIR)/include"' -DNVFP4_INCLUDE='"$(NVFP4EFFMA_DIR)/include"' -DNVFP4_SRC='"$(NVFP4EFFMA_DIR)/src"' -DCUDA_INCLUDE='"$(CUDA_HOME)/include"' -o $@ $< out/native/libmlops_norm.a -lnvrtc -lcuda
+	$(NVCC) $(FLAGS) $(TEST_GENCODE) -DNORM_INCLUDE='"$(CURDIR)/include"' -DNVFP4_INCLUDE='"$(NVFP4EFFMA_DIR)/include"' -DNVFP4_SRC='"$(NVFP4EFFMA_DIR)/src"' -DCUDA_INCLUDE='"$(CUDA_HOME)/include"' -o $@ $< out/native/libmlops_norm.a -lnvrtc -lcuda
 test-bin: out/test_norm out/test_items
 # mlops_norm against a host emulation, the INT8 and NVFP4 outputs also against nvfp4a_quantize, and its items through NVRTC (GPU $(GPU))
 test: out/test_norm out/test_items
@@ -60,3 +60,6 @@ clean:
 	rm -rf out
 
 .PHONY: all lib test-bin test bench install clean
+
+LIB_CONFIG_NAME := mlops_norm
+$(eval $(call track_build_config,out/test_norm out/test_items))

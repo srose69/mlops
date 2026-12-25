@@ -47,8 +47,8 @@ $(1):
 endef
 OBJDIR ?= out/obj
 $(eval $(call LIBRARY,$(OBJDIR),$(GENCODE) --threads $(NVCC_THREADS),$(ARCHS)))
-$(eval $(call LIBRARY,out/native,-arch=sm_$(TEST_ARCH),$(TEST_ARCH)))
-$(eval $(call LIBRARY,out/cvt,-arch=sm_$(TEST_ARCH) -DQAT_FP8_CVT_MODEL,))
+$(eval $(call LIBRARY,out/native,$(TEST_GENCODE),$(TEST_ARCH)))
+$(eval $(call LIBRARY,out/cvt,$(TEST_GENCODE) -DQAT_FP8_CVT_MODEL,))
 out/libmlops_optimizers.a: $(OBJDIR)/libmlops_optimizers.a
 	cp $< $@
 # libmlops_optimizers.a for $(ARCHS) (default: every architecture sm_50..sm_90; SASS only)
@@ -56,7 +56,7 @@ lib: out/libmlops_optimizers.a
 
 # ---- tests and benchmark (local architecture) --------------------------------------------------------
 # -ffp-contract=off (FLAGS): the host side of the codec tests must not fuse what qat_codec.cuh keeps separate
-NATIVE_FLAGS = $(FLAGS) -arch=sm_$(TEST_ARCH)
+NATIVE_FLAGS = $(FLAGS) $(TEST_GENCODE)
 NVFP4_LINK   = $(or $(NVFP4EFFMA_LIB),$(error libnvfp4effma.a not found (tests and bench call mlops_adamw_qat_init): \
                build NVFP4EffMA (make) or set NVFP4EFFMA_LIB))
 out/test_adamw: adamw/tests/test_adamw.cu out/native/libmlops_optimizers.a
@@ -99,3 +99,6 @@ clean:
 	rm -rf out
 
 .PHONY: all lib test-bin bench-bin test qat bench install clean
+
+LIB_CONFIG_NAME := mlops_optimizers
+$(eval $(call track_build_config,out/test_adamw out/test_qat_grouped out/test_adamw_qat out/test_adamw_qat_cvt out/bench_adamw))
